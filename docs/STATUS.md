@@ -19,6 +19,20 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | Played | the AMD fixes on the RX 6700 XT (2026-11-16) and on an NVIDIA card (2026-11-17). Issue 17's fix by the reporter on Vega (2026-11-24) |
 | Next | 90 FPS step 2 and the mouse camera by hand; the clouds on Vega (issue 17's last report); FSR 3.1: plan below, not started |
 
+## Release 0.4.2 (2026-12-01)
+
+- **Contents:** the camera's pace (`bb38b5b`). Smaller shaders, less CPU time a draw, the recording thread, frames overlapped, the
+  Kraken goo's stages known again (`c92a9a6`).
+- **Files:** runtime `a9655649`, relinked with the commit stamp from the objects of the installed and played `6922f317`; zip
+  `9cdac27f`, 84.2 MB, 1,016 files; notes `release/RELEASE-NOTES-0.4.2.md`. Beside 0.4.1's package only the runtime, the
+  launcher's starter and `VERSION` differ.
+- **New-player test** on the unzipped package (`test-fresh.py --web`, RTX 3080): Install from an extracted dump in 200 s, no error, next step
+  Play. The game drew 1,200 frames and exited 0, no pipeline failing. Its 40 s ended during the shader preparation, since
+  every stage changed. A second start took up where it stopped and finished at 45 s (2,680 and 3,117 stages, 5,797 in
+  all), the bar gone. A third had nothing to prepare. Both exited 0.
+- **Not checked:** an update from 0.4.1 (recompile, one more preparation), AMD and Intel, this build under the validation layer,
+  chapter 14's goo and the camera by hand.
+
 ## The game builds a frame while the one before is recorded (2026-11-30; installed (rollback install-20261130), played by hand)
 
 - **Why:** the 45 FPS jump onto the platform before the Japanese gate (next section): 6 ms of game and 11 to 12 ms of recording, one
