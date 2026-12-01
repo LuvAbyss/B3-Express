@@ -12,9 +12,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PROF_THREADS 256
-#define PROF_BUCKETS 16384 /* a power of two */
-#define PROF_SHOWN 200
+#define PROF_THREADS   256
+#define PROF_BUCKETS   16384 /* a power of two */
+/* the render thread's work spreads over many small runtime functions, below a top 200 of idle waits */
+#define PROF_SHOWN     4096
 #define PROF_PERIOD_MS 10000
 
 extern char __ImageBase; /* the linker's: the executable's load address */
@@ -221,7 +222,6 @@ static int bucket_cmp(const void* a, const void* b) {
 static void write_profile(u64 started) {
     static ProfBucket sorted[PROF_BUCKETS];
     char path[1200];
-    u64 image = (u64)(size_t)&__ImageBase;
     FILE* f;
     int i, n = 0;
     snprintf(path, sizeof path, "%sprofile.txt", g_exedir);
@@ -233,16 +233,11 @@ static void write_profile(u64 started) {
     fprintf(f, "ScarletNX profile: %llu samples in %.0f s, %d thread slots used, %llu not placed\n",
             (unsigned long long)g_samples, (double)(plat_ns() - started) / 1e9,
             __atomic_load_n(&g_threads_used, __ATOMIC_ACQUIRE), (unsigned long long)g_unplaced);
-    for (i = 0; i < n && i < PROF_SHOWN; i++) {
-        const ProfFn* fn = fn_at(sorted[i].key);
-        double pct = g_samples ? 100.0 * sorted[i].count / (double)g_samples : 0;
-        if (fn && fn->host == sorted[i].key)
-            fprintf(f, "%6.2f%% %8u  game function %llx\n", pct, sorted[i].count, (unsigned long long)fn->guest);
-        else if (sorted[i].key >= image && sorted[i].key - image < 0x10000000u)
-            fprintf(f, "%6.2f%% %8u  runtime +%llx\n", pct, sorted[i].count,
-                    (unsigned long long)(sorted[i].key - image));
-        else
-            fprintf(f, "%6.2f%% %8u  host %llx\n", pct, sorted[i].count, (unsigned long long)sorted[i].key);
+    for (i = 0; i < n && i < PROF_SHOWN; i++) { /* no thread is suspended here, so naming a module may lock */
+        char text[64];
+        key_text(sorted[i].key, text, sizeof text);
+        fprintf(f, "%6.2f%% %8u  %s\n", g_samples ? 100.0 * sorted[i].count / (double)g_samples : 0, sorted[i].count,
+                text);
     }
     fclose(f);
 }
@@ -289,6 +284,13 @@ static DWORD WINAPI sampler(LPVOID unused) {
         }
         if (plat_ns() >= next_write) {
             write_profile(started);
+            if (!__atomic_load_n(&g_spike_req, __ATOMIC_ACQUIRE)) { /* and by thread, the ring's last 2 s, in the log */
+                g_spike_what = "of the last 2 s (each write of profile.txt)";
+                g_spike_to = plat_ns();
+                g_spike_from = g_spike_to - 2000000000ull;
+                g_spike_frame = 0;
+                spike_report();
+            }
             next_write += (u64)PROF_PERIOD_MS * 1000000u;
         }
     }

@@ -1119,15 +1119,16 @@ static void replay_dyn(NvnDrawDyn* y) { /* lock held */
     for (i = 0; i < g_ds.nstream && i < 16; i++) y->stride[i] = (u32)g_ds.vstream[i] & 0xFFFF;
 }
 static void stage_bind(const ProgStage* ps, NvnStageBind* b);
-static void replay_draw(const HostCmd* h, const NvnPipeDesc* d, ProgStage* const* st) { /* lock held */
-    const char* nm = g_spec[h->op].name + 16;                                           /* after "nvnCommandBuffer" */
+/* frag: the fragment stage's bindings, which the pipeline's key already took */
+static void replay_draw(const HostCmd* h, const NvnPipeDesc* d, ProgStage* const* st, const NvnStageBind* frag) {
+    const char* nm = g_spec[h->op].name + 16; /* after "nvnCommandBuffer" */
     NvnStageBind bind[5];
     NvnDrawDyn y;
     NvnDrawCall call;
     int s;
-    memset(bind, 0, sizeof bind);
-    for (s = 0; s < 5; s++)
+    for (s = 0; s < 4; s++)
         if (st[s]) stage_bind(st[s], &bind[s]);
+    if (st[4]) bind[4] = *frag;
     memset(&call, 0, sizeof call);
     call.primitive = (u32)h->a[0];
     call.index_type = (u32)h->a[1];
@@ -1234,15 +1235,16 @@ static ProgStage* bound_stage(int stage, int* err) { /* lock held: NULL for none
 }
 static void draw_pipeline_body(const HostCmd* h);
 static void draw_pipeline(const HostCmd* h) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     draw_pipeline_body(h);
-    vk_nvn_time_add(RPT_CMD_DRAW, plat_ns() - t0);
+    vk_nvn_time_add(RPT_CMD_DRAW, vk_nvn_ns() - t0);
 }
 static void draw_pipeline_body(const HostCmd* h) { /* lock held: a draw command, its first argument the primitive */
     u32 primitive = (u32)h->a[0];
     static const int gfx[5] = {ST_VS, ST_TCS, ST_TES, ST_GS, ST_FS};
     NvnPipeDesc d;
     NvnStageKey key[5];
+    NvnStageBind frag;
     ProgStage* st[5];
     u32 io_in[5], io_out[5], io_frag[5], i, last_out = 0;
     int s, err, made = 0;
@@ -1280,17 +1282,16 @@ static void draw_pipeline_body(const HostCmd* h) { /* lock held: a draw command,
         }
     key[4].unfed = io_in[4] & ~last_out;
     if (st[4]) { /* the fragment program's integer and depth-compared colour textures, as bound */
-        NvnStageBind b;
-        stage_bind(st[4], &b);
-        vk_nvn_tex_key(st[4]->mod, &b, &key[4]);
+        stage_bind(st[4], &frag);
+        vk_nvn_tex_key(st[4]->mod, &frag, &key[4]);
     }
     memset(&d, 0, sizeof d);
-    t0 = plat_ns();
+    t0 = vk_nvn_ns();
     for (s = 0; s < 5; s++) {
         d.mod[s] = st[s] ? stage_variant(st[s], &key[s]) : -1;
         if (st[s] && d.mod[s] < 0) FAIL("a stage not translated for the draw's key");
     }
-    g_fr_pipe_ns += plat_ns() - t0;
+    g_fr_pipe_ns += vk_nvn_ns() - t0;
     if (!g_live) draw_descriptors(st, d.mod, 5);
     d.primitive = primitive;
     d.patch = g_ds.patch;
@@ -1323,9 +1324,9 @@ static void draw_pipeline_body(const HostCmd* h) { /* lock held: a draw command,
     d.chanmask = (u32)g_ds.chanmask;
     /* depth test on, NVN_DEPTH_FUNC_EQUAL (3): the colour pass of a depth prepass */
     d.fade_cut = d.depth_format && (g_ds.depth & 1) && (g_ds.depth >> 4 & 15) == 3 && vk_nvn_shader_fade_cut(d.mod[4]);
-    t0 = plat_ns();
+    t0 = vk_nvn_ns();
     s = vk_nvn_pipeline(&d, &made, why, sizeof why);
-    g_fr_pipe_ns += plat_ns() - t0;
+    g_fr_pipe_ns += vk_nvn_ns() - t0;
     if (!s) {
         if (g_replaying) vk_nvn_replay_skip("no pipeline");
         FAIL(why);
@@ -1333,13 +1334,13 @@ static void draw_pipeline_body(const HostCmd* h) { /* lock held: a draw command,
     g_pd_ok++;
     g_pd_made += (u64)made;
     g_fr_made += (u64)made;
-    if (g_replaying) replay_draw(h, &d, st);
+    if (g_replaying) replay_draw(h, &d, st, &frag);
 }
 static void dispatch_pipeline_body(const HostCmd* h, int indirect);
 static void dispatch_pipeline(const HostCmd* h, int indirect) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     dispatch_pipeline_body(h, indirect);
-    vk_nvn_time_add(RPT_CMD_DISPATCH, plat_ns() - t0);
+    vk_nvn_time_add(RPT_CMD_DISPATCH, vk_nvn_ns() - t0);
 }
 static void dispatch_pipeline_body(const HostCmd* h, int indirect) { /* lock held: DispatchCompute(Indirect) */
     int err, made = 0;
@@ -1630,15 +1631,20 @@ static void ds_dynamic(const HostCmd* h, const u8* blob) { /* lock held */
         "SetStencilValueMask", "SetAlphaRef", "SetBlendColor",       "SetLineWidth",    "SetPolygonOffsetClamp",
         "BindVertexBuffers",   "ClearColor",  "ClearDepthStencil",   "DispatchCompute", "DispatchComputeIndirect",
         "CopyBufferToBuffer",  "ClearBuffer", "UpdateUniformBuffer", "SetDepthBounds"};
-    static int op[NDYN] = {-2};
+    static u8 of[NOPS]; /* a command's place above, plus 1 */
+    static int ready;
     u32 i, k;
-    if (op[0] == -2)
+    if (!ready) {
+        ready = 1;
         for (k = 0; k < NDYN; k++) {
             char full[64];
+            int op;
             snprintf(full, sizeof full, "nvnCommandBuffer%s", names[k]);
-            op[k] = op_named(full);
+            op = op_named(full);
+            if (op >= 0) of[op] = (u8)(k + 1);
         }
-    for (k = 0; k < NDYN && op[k] != h->op; k++) {}
+    }
+    k = of[h->op] ? of[h->op] - 1u : NDYN;
     switch (k) {
         case VP: /* (cmd, x, y, w, h) */
         case SC:
@@ -1704,9 +1710,9 @@ static void ds_dynamic(const HostCmd* h, const u8* blob) { /* lock held */
 /* every resource reference in a submitted list, and its state objects decoded */
 static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only);
 static void check_list(CPU* RESTRICT c, const CmdList* l) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     check_list_body(c, l, 0);
-    vk_nvn_time_add(RPT_LISTS, plat_ns() - t0);
+    vk_nvn_time_add(RPT_LISTS, vk_nvn_ns() - t0);
 }
 /* decode_only: the state objects a list binds are decoded (the getters need the game's thread), nothing else */
 static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only) {
@@ -1722,7 +1728,7 @@ static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only) 
                   {"nvnCommandBufferBindMultisampleState", S_MULTISAMPLE, 0x18},
                   {"nvnCommandBufferBindVertexAttribState", S_VATTR, 4},
                   {"nvnCommandBufferBindVertexStreamState", S_VSTREAM, 8}};
-    static int state_op[8] = {-2};
+    static u8 state_of[NOPS]; /* a command's entry above, plus 1; 0 for another command */
     u32 si;
     static int op_vb = -2, op_ubo, op_ssbo, op_tex, op_img, op_rt, op_de, op_dei, op_dein, op_mdi, op_dci, op_copy,
                op_clear;
@@ -1743,8 +1749,11 @@ static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only) 
         op_clear = op_named("nvnCommandBufferClearBuffer");
     }
     static int op_prog = -2;
-    if (state_op[0] == -2)
-        for (si = 0; si < 8; si++) state_op[si] = op_named(states[si].name);
+    if (op_prog == -2)
+        for (si = 0; si < 8; si++) {
+            int at = op_named(states[si].name);
+            if (at >= 0) state_of[at] = (u8)(si + 1);
+        }
     static int op_patch, op_clamp, op_disp, op_tpool, op_spool;
     if (op_prog == -2) {
         op_prog = op_named("nvnCommandBufferBindProgram");
@@ -1756,12 +1765,11 @@ static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only) 
     }
     if (decode_only) {
         for (k = 0; k < l->n; k++)
-            for (si = 0; si < 8; si++)
-                if (l->cmd[k].op == state_op[si])
-                    for (j = 0; j + states[si].size <= l->cmd[k].blob_len; j += states[si].size) {
-                        u64 v;
-                        state_decode(c, states[si].kind, l->bytes + l->cmd[k].blob + j, states[si].size, &v);
-                    }
+            if ((si = state_of[l->cmd[k].op]) != 0)
+                for (si--, j = 0; j + states[si].size <= l->cmd[k].blob_len; j += states[si].size) {
+                    u64 v;
+                    state_decode(c, states[si].kind, l->bytes + l->cmd[k].blob + j, states[si].size, &v);
+                }
         return;
     }
     if (!g_ds_set) ds_reset();
@@ -1783,10 +1791,9 @@ static void check_list_body(CPU* RESTRICT c, const CmdList* l, int decode_only) 
         if (op_fence == -2) op_fence = op_named("nvnCommandBufferFenceSync");
         if (op == op_fence) vk_nvn_live_fence();
         ds_dynamic(h, blob);
-        for (si = 0; si < 8; si++) {
-            int kind = states[si].kind;
+        if ((si = state_of[op]) != 0) {
+            int kind = states[--si].kind;
             u32 n = 0;
-            if (op != state_op[si]) continue;
             if (kind == S_VATTR || kind == S_VSTREAM) { /* an array: these, and the rest off */
                 if (kind == S_VATTR)
                     g_ds.nattr = 0;
@@ -2019,6 +2026,50 @@ static void rt_start(void) {
     __atomic_store_n(&g_rt, 1, __ATOMIC_RELEASE);
     LOG("nvn-cmdlist: the replay runs on its own thread\n");
 }
+/* The frame's draw thread polls one sync (nvnSyncWait, timeout 0) until the GPU is done with the frame it submitted,
+   and only then builds the next: the game's work and the replay one after the other, 6 and 11 ms of chapter 3's
+   heaviest views. What a frame reads the game keeps in three copies (measured: of 6,000 ranges a frame none is written
+   by the game before the next submit), so the wait is only its limit of one frame in flight. Here the limit is two: the
+   poll is answered as signaled while the frame is replayed, once the GPU is done with the frame before it. The sync,
+   its releases and every other wait stay as they are. Only for a sync that was the one thing the thread polled in each
+   of the frames before, so that a load's copies are waited for, and in frames worth it. SNX_NVN_OVERLAP=0: never */
+#define OV_STREAK 30  /* frames that polled only this sync */
+#define OV_DRAWS  500 /* draws of the window, a movie's and a menu's frames have fewer */
+static __thread struct {
+    u64 obj, polled, gate;
+    u32 streak, draws;
+    int mixed; /* this frame polled another sync too */
+} tls_ov;      /* of the thread that submits */
+static u64 g_ov_n;
+static int ov_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char* e = getenv("SNX_NVN_OVERLAP");
+        on = !e || e[0] != '0';
+    }
+    return on;
+}
+static void ov_submit(u32 draws) { /* the window before this one is replayed */
+    if (tls_ov.polled && !tls_ov.mixed && tls_ov.polled == tls_ov.obj) {
+        if (tls_ov.streak < OV_STREAK) tls_ov.streak++;
+    } else
+        tls_ov.streak = 0;
+    tls_ov.obj = tls_ov.polled;
+    tls_ov.polled = 0;
+    tls_ov.mixed = 0;
+    tls_ov.draws = draws;
+    tls_ov.gate = vk_nvn_gate();
+}
+/* a poll of this thread: 1 to answer it as signaled */
+static int ov_poll(u64 obj, int timed_out) {
+    if (tls_ov.polled && tls_ov.polled != obj) tls_ov.mixed = 1;
+    tls_ov.polled = obj;
+    if (!timed_out || tls_ov.mixed || tls_ov.obj != obj || tls_ov.streak < OV_STREAK || tls_ov.draws < OV_DRAWS ||
+        !rt_on() || !ov_on() || !vk_nvn_gate_done(tls_ov.gate))
+        return 0;
+    __atomic_add_fetch(&g_ov_n, 1, __ATOMIC_RELAXED);
+    return 1;
+}
 static void rt_stats(void) { /* every 600 presents, g_lk held */
     static u64 ns_seen, n_seen;
     u64 ns, n;
@@ -2030,6 +2081,8 @@ static void rt_stats(void) { /* every 600 presents, g_lk held */
         "the game's threads waited %.2f ms for the tables (%llu times over 0.1 ms); state objects found undecoded %llu\n",
         rt_on() ? "on" : "off", (double)(ns - ns_seen) / 6e8, (unsigned long long)(n - n_seen),
         (double)g_lk_wait_ns / 6e8, (unsigned long long)g_lk_waits, (unsigned long long)g_decode_missed);
+    LOG("nvn-cmdlist: frames the game went on building during the replay of the one before: %llu\n",
+        (unsigned long long)__atomic_exchange_n(&g_ov_n, 0, __ATOMIC_RELAXED));
     ns_seen = ns;
     n_seen = n;
     g_lk_wait_ns = g_lk_waits = 0;
@@ -2039,7 +2092,7 @@ static void queue_submit(CPU* RESTRICT c, const NvnFn* f) { /* (queue, count, ha
     static int replay_read;
     u64 count = c->x[1] & 0xFFFFFFFFu, i;
     const u8* p = count && count <= 64 ? cpu_bytes(c->x[2], count * 8) : NULL;
-    u64 handles[64];
+    u64 handles[64], draws;
     RtJob j;
     int rt = rt_on();
     if (p) memcpy(handles, p, count * 8);
@@ -2083,6 +2136,7 @@ static void queue_submit(CPU* RESTRICT c, const NvnFn* f) { /* (queue, count, ha
         }
     }
     pm_lock(&g_rec);
+    draws = g_draws;
     for (i = 0; p && i < count; i++) {
         int k;
         CmdList* l = NULL;
@@ -2099,7 +2153,9 @@ static void queue_submit(CPU* RESTRICT c, const NvnFn* f) { /* (queue, count, ha
         l->inflight = 1; /* and not before */
         j.list[j.n++] = (u8)(l - g_list);
     }
+    draws = g_draws - draws;
     pm_unlock(&g_rec);
+    if (rt) ov_submit((u32)draws);
     if (rt) {
         for (i = 0; i < j.n; i++) check_list_body(c, &g_list[j.list[i]], 1);
         pm_unlock(&g_lk);
@@ -2115,6 +2171,7 @@ static void queue_submit(CPU* RESTRICT c, const NvnFn* f) { /* (queue, count, ha
 static void sync_wait(CPU* RESTRICT c, const NvnFn* f) {
     u64 t0 = plat_ns(), obj = c->x[0], timeout = c->x[1], ns;
     nvn_guest(c, f);
+    if (tls_ov.gate && !timeout && !strcmp(f->name, "nvnSyncWait") && ov_poll(obj, (u32)c->x[0] == 2)) c->x[0] = 0;
     ns = plat_ns() - t0;
     __atomic_add_fetch(&g_sync_ns, ns, __ATOMIC_RELAXED);
     __atomic_add_fetch(&g_sync_n, 1, __ATOMIC_RELAXED);

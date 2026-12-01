@@ -222,6 +222,7 @@ VkCommandBuffer vk_cmd(void) {
         VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
         VK_OK(vkBeginCommandBuffer(f->cbs[f->icb], &bi));
+        vk_defer_begin(f->cbs[f->icb]);
         f->recording = 1;
     }
     return f->cbs[f->icb];
@@ -304,6 +305,8 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
         mem_flush_span(f->stage.mem, f->stage.flushed, f->stage.used, f->stage.cap);
         f->stage.flushed = f->stage.used;
     }
+    vk_defer_flush();
+    vk_defer_begin(VK_NULL_HANDLE);
     VK_OK(vkEndCommandBuffer(cb));
     VkSemaphoreSubmitInfo w[2] = {
         {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait, .stageMask = wait_stage}};
@@ -418,6 +421,10 @@ static VkDescriptorPool desc_pool_new(void) {
     return p;
 }
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout) {
+    VkDescriptorSet set;
+    return vk_desc_alloc_n(&layout, 1, &set) ? set : VK_NULL_HANDLE;
+}
+int vk_desc_alloc_n(const VkDescriptorSetLayout* layouts, u32 n, VkDescriptorSet* sets) {
     vk_cmd(); /* the pools are reset when the frame starts */
     Frame* f = &g_fr[g_cur];
     for (int tries = 0; tries < 2; tries++) {
@@ -425,25 +432,24 @@ VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout) {
         if (f->ipool == f->npool) {
             if (f->npool == (int)(sizeof f->pool_d / sizeof f->pool_d[0])) {
                 LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws skipped)\n");
-                return VK_NULL_HANDLE;
+                return 0;
             }
             VkDescriptorPool p = desc_pool_new();
-            if (!p) return VK_NULL_HANDLE;
+            if (!p) return 0;
             f->pool_d[f->npool++] = p;
         }
         VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
                                           .descriptorPool = f->pool_d[f->ipool],
-                                          .descriptorSetCount = 1,
-                                          .pSetLayouts = &layout};
-        VkDescriptorSet set;
-        VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, &set);
-        if (r == VK_SUCCESS) return set;
+                                          .descriptorSetCount = n,
+                                          .pSetLayouts = layouts};
+        VkResult r = vkAllocateDescriptorSets(g_vk.dev, &ai, sets);
+        if (r == VK_SUCCESS) return 1;
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) {
             VK_OK(r);
-            return VK_NULL_HANDLE;
+            return 0;
         }
     }
-    return VK_NULL_HANDLE;
+    return 0;
 }
 
 /* vk_cmd() first: after a frame advance g_cur is the next slot, still holding an older frame's work. Starting it waits for

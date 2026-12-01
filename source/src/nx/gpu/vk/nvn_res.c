@@ -42,11 +42,14 @@ static int prep_mode(void) { return rp_scaling() + 2 * g_opt_dither; }
    again and keep it for the draw, which then only links. The preparation pass itself only fills the driver's cache */
 static int g_prep_run;
 static int prep_keep(void) { return !g_prep_run && vk_lib_cache_slow(); }
-/* the driver the prepared stages are for, "c" after it when vertex stages are prepared with depth clamp too: the
-   launcher compares it as text, so a pass made before that is done again */
+/* the driver the prepared stages are for, "c" after it when vertex stages are prepared with depth clamp too, then the
+   translator's generation: the launcher compares it as text, so a pass made before that is done again. A change that
+   alters most stages' SPIR-V raises the generation: the driver has none of them, and a stage taken for prepared would
+   compile at its first draw */
+#define PREP_GENERATION 2 /* 2: 2026-11-29, smaller shaders */
 static const char* prep_gpu(void) {
     static char id[16];
-    snprintf(id, sizeof id, "%08x%s", g_vk.props.driverVersion, vk_lib_cache_slow() ? "c" : "");
+    snprintf(id, sizeof id, "%08x%s-%d", g_vk.props.driverVersion, vk_lib_cache_slow() ? "c" : "", PREP_GENERATION);
     return id;
 }
 
@@ -265,22 +268,24 @@ static int cb1_read(u32 idx, u32 off, u32* out) {
    NULL, the caller to free it), with the even pattern's discard instead: a pass that can't blend by the alpha (a depth
    prepass, or the colour pass that draws only where that depth is equal) has to cut the object as its other pass does,
    or the faded object's whole shape stays in the depth and hides what is behind it */
-static void dither_stage(u32** spv, size_t* words, ShaderInfo* si, u32** cut, size_t* cut_words) {
+static void dither_stage(u32** spv, size_t* words, ShaderInfo* si, const u8* code, u32 window, u32** cut,
+                         size_t* cut_words) {
     static int mode = -1, stages, compares;
     static float fade = -1.0f;
     /* Stages that shape their alpha into a cut-out as well as fade it: the Kraken's goo in chapter 14 and the ground
        patches it leaves (a box carved to its shape by noise textures and the scene's depth). Blended, the faint
        part of that alpha shows as a flat black slab, so they keep the game's discard: the goo as the game has it
        (goo[]), the ground patches (patches[], drawn without culling) with the pattern at the screen's own pixels,
-       which is too fine to show as dots. They are known by the FNV-1a hash of their translated SPIR-V (the id
-       SNX_DITHER_LOG=1 prints), found by logging every blended draw on the Kraken route and keeping stages back one
-       by one until the slab was gone. Every other fade is blended. Bayonetta 3 v1.2.0; a change of the translator
-       changes the hashes */
-    static const u32 goo[] = {0xc70b81b3u, 0xf365d5d8u, 0xbf85cba5u, 0x66bb28fbu, 0x6e52579bu};
-    static const u32 patches[] = {0xbd400088u, 0x2041db38u, 0xf9977847u};
+       which is too fine to show as dots. They are known by the hash of the game's program (shader_hash), found by
+       logging every blended draw on the Kraken route and keeping stages back one by one until the slab was gone. The
+       hash of the translated SPIR-V that named them before 2026-11-29 changed with the translator, the resolution
+       scale and the GPU. Every other fade is blended. Bayonetta 3 v1.2.0 */
+    static const u64 goo[] = {0x1d475df9ffd48301ull, 0x335c83e94f99551aull, 0x0c39eea04788a06full,
+                              0x0973d84b4160a32bull, 0xa1094809dd85a100ull};
+    static const u64 patches[] = {0x226271b4e1f8777aull, 0x74355aea4cb45e19ull, 0xcaeed56de4989e74ull};
     int n, blend = 0, k, m;
-    u32 h0 = 2166136261u;
-    size_t w;
+    u32 len;
+    u64 h0;
     if (mode < 0) {
         const char* e = getenv("SNX_DITHER_FADE");
         mode = g_opt_dither;
@@ -290,7 +295,7 @@ static void dither_stage(u32** spv, size_t* words, ShaderInfo* si, u32** cut, si
             fade >= 0.0f ? ", every fade at a fixed alpha (SNX_DITHER_FADE)" : "");
     }
     if (mode == DITHER_GAME && fade < 0.0f) return;
-    for (w = 0; w < *words; w++) h0 = (h0 ^ (*spv)[w]) * 16777619u;
+    h0 = vk_shader_hash(code, window, &len, cb1_read);
     m = mode;
     if (mode == DITHER_BLEND && fade < 0.0f) {
         for (k = 0; k < (int)(sizeof goo / sizeof *goo); k++)
@@ -312,7 +317,10 @@ static void dither_stage(u32** spv, size_t* words, ShaderInfo* si, u32** cut, si
     }
     if (n <= 0) return;
     if (getenv("SNX_DITHER_LOG"))
-        LOG("nvn-live: object fade stage %08x: %d fades%s\n", h0, n, blend ? " (blended)" : m != mode ? " (even)" : "");
+        LOG("nvn-live: object fade stage %016llx: %d fades%s\n", (unsigned long long)h0, n,
+            blend       ? " (blended)"
+            : m != mode ? " (even)"
+                        : "");
     si->dither_blend = blend;
     stages++, compares += n;
     if (stages <= 3 || stages % 100 == 0) LOG("nvn-live: object fade: %d stages changed, %d fades\n", stages, compares);
@@ -383,7 +391,7 @@ static u32* stage_spirv(int stage, const u8* code, u32 window, int compute_stub,
     g_shader_instance_base_builtin = g_vk.has_shader_draw_parameters;
     spv = vk_translate_spirv(code, window, stage, &si, words, cb1_read, &reads);
     g_shader_instance_base_builtin = 0;
-    if (spv && stage == ST_FS) dither_stage(&spv, words, &si, cut, cut_words);
+    if (spv && stage == ST_FS) dither_stage(&spv, words, &si, code, window, cut, cut_words);
     g_cb1 = NULL;
     free(reads.r);
     *out = si;
@@ -1221,10 +1229,13 @@ static int pipe_key(const NvnPipeDesc* d, PipeKey* k, u32* bstream, char* why, u
 static int g_rp_real; /* g_rp.real, which is defined further on */
 static int g_rp_win;  /* a host window is open (vk_nvn_live_window): g_rp.cb is recording and may be submitted */
 static NvnPipe* pipe_get(const NvnPipeDesc* d, int* made) { /* the cache entry for d, made now when new */
-    u64 h = vk_hash(d, sizeof *d);
+    static NvnPipe* last; /* the draw's second call, and runs of draws of one description */
+    u64 h;
     NvnPipe* p;
     PipeKey k;
     *made = 0;
+    if (last && !memcmp(&last->d, d, sizeof *d)) return last;
+    h = vk_hash(d, sizeof *d);
     for (p = g_pipe[h & 1023]; p; p = p->next)
         if (p->h == h && !memcmp(&p->d, d, sizeof *d)) break;
     if (!p) {
@@ -1259,7 +1270,7 @@ static NvnPipe* pipe_get(const NvnPipeDesc* d, int* made) { /* the cache entry f
         p->next = g_pipe[h & 1023];
         g_pipe[h & 1023] = p;
     }
-    return p;
+    return last = p;
 }
 int vk_nvn_pipeline(const NvnPipeDesc* d, int* made, char* why, u32 why_size) {
     NvnPipe* p = pipe_get(d, made);
@@ -1863,6 +1874,7 @@ static struct {
     char why[16][64];
     u64 why_n[16];
 } g_rp;
+static u32 g_rp_tchange = 1; /* goes up when an image's place in g_rp.t gets another address or size */
 
 /* SNX_GPU_MARKERS=1 (g_vk.has_marker): each replayed draw and dispatch writes its number into a host buffer as it
    starts and as it ends (VK_AMD_buffer_marker), so a lost device names the work the GPU was in (issue 16) */
@@ -2216,6 +2228,10 @@ static struct {
     VkBuffer ib;
     u64 io;
     u32 it;
+    VkDescriptorSet set[5]; /* by set number */
+    u32 nvb;                /* the vertex buffers bound: the first nvb of these */
+    VkBuffer vb[17];
+    VkDeviceSize vo[17], vs[17];
 } g_rpd;
 /* SNX_NVN_PASSTIME=n: every n frames, GPU time of each rendering pass and compute dispatch, one line in the log. A frame
    sampled while the last one's results are out is skipped. An interval counts for the mark that ends it; time between
@@ -2377,6 +2393,8 @@ static void rp_end_rendering(void) {
     g_rpd.valid = 0;
     g_rpd.pipe = VK_NULL_HANDLE;
     g_rpd.ib = VK_NULL_HANDLE;
+    g_rpd.nvb = 0;
+    memset(g_rpd.set, 0, sizeof g_rpd.set);
     if (!g_rp.rendering) return;
     vkCmdEndRendering(g_rp.cb);
     pt_mark(PT_PASS, g_rp.rw, g_rp.rh, (u32)g_rp.drawn - g_pt.drawn_at);
@@ -2409,8 +2427,30 @@ static int rp_pool_add(void) { /* the sets' layouts hold the indexed texture arr
     g_rp.npool++;
     return 1;
 }
-static int rp_set_alloc(VkDescriptorSetLayout layout, VkDescriptorSet* set) {
-    if (g_rp.live) return (*set = vk_desc_alloc(layout)) != VK_NULL_HANDLE;
+#define RP_SET_BATCH 16
+static int rp_set_alloc(int vs, VkDescriptorSet* set) { /* a set of g_vk_dslayout[vs] */
+    VkDescriptorSetLayout layout = g_vk_dslayout[vs];
+    if (g_rp.live) { /* taken a few at a time: a call of the driver for each cost more than the writes into it */
+        static struct {
+            VkDescriptorSet set[RP_SET_BATCH];
+            u64 frame;
+            u32 left;
+        } spare[5];
+        u64 frame;
+        vk_cmd(); /* the frame starts, and with it the pools the spare sets come from */
+        frame = vk_frame_id();
+        if (!spare[vs].left || spare[vs].frame != frame) {
+            VkDescriptorSetLayout l[RP_SET_BATCH];
+            u32 k;
+            for (k = 0; k < RP_SET_BATCH; k++) l[k] = layout;
+            spare[vs].left = 0;
+            if (!vk_desc_alloc_n(l, RP_SET_BATCH, spare[vs].set)) return 0;
+            spare[vs].frame = frame;
+            spare[vs].left = RP_SET_BATCH;
+        }
+        *set = spare[vs].set[--spare[vs].left];
+        return 1;
+    }
     VkDescriptorSetAllocateInfo ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorSetCount = 1, .pSetLayouts = &layout};
     ai.descriptorPool = g_rp.dpool[g_rp.npool - 1];
@@ -2429,6 +2469,28 @@ enum { DP_PIPE, DP_TEX, DP_SET, DP_BUF, DP_CMD, DP_SET_VK, DP_N };
 static u64 g_dp[DP_N];
 static u64 g_set_reused; /* stage sets the draw before's served, until the pace line */
 void vk_nvn_time_add(int kind, u64 ns) { g_rpt[kind] += ns; }
+/* Reading the performance counter was a tenth of the runtime's samples in a fight. The time stamp counter, scaled by
+   what both counted since the first window, says the same at a third of the price; it is only for what the log
+   averages. Until it is scaled, and on other processors, plat_ns */
+static u64 g_tick0, g_tick_ns0;
+static double g_tick_ns; /* nanoseconds a tick, 0 until known */
+u64 vk_nvn_ns(void) {
+#if defined(__x86_64__)
+    if (g_tick_ns > 0.0) return g_tick_ns0 + (u64)((double)(__builtin_ia32_rdtsc() - g_tick0) * g_tick_ns);
+#endif
+    return plat_ns();
+}
+static void rp_tick_scale(void) { /* a window opens: no pair of readings is under way */
+#if defined(__x86_64__)
+    u64 ns;
+    if (g_tick_ns > 0.0) return;
+    ns = plat_ns();
+    if (!g_tick0)
+        g_tick0 = __builtin_ia32_rdtsc(), g_tick_ns0 = ns;
+    else if (ns - g_tick_ns0 > 500000000ull)
+        g_tick_ns = (double)(ns - g_tick_ns0) / (double)(__builtin_ia32_rdtsc() - g_tick0);
+#endif
+}
 static void rp_targets_body(const NvnTarget* color, u32 n, const NvnTarget* depth);
 static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const NvnDrawDyn* y, const NvnDrawCall* call);
 static void rp_dispatch_body(int mod, const NvnStageBind* b, u32 x, u32 y, u32 z, u64 indirect);
@@ -2454,6 +2516,7 @@ int vk_nvn_replay_begin(void) {
     int i;
     if (g_rp.on) return 1;
     memset(&g_rp, 0, sizeof g_rp);
+    g_rp_tchange++;
     g_nrpw = g_rpw_full = 0;
     g_rp.dep = -1;
     g_rp.psx = g_rp.psy = 1.0f;
@@ -2527,6 +2590,7 @@ static int rp_target_vk(const NvnTarget* t, VkFormat f, int scale) {
     }
     if (!f || !t->w || !t->h) return -1;
     r = &g_rp.t[i];
+    g_rp_tchange++;
     memset(r, 0, sizeof *r);
     r->gpu = t->gpu;
     r->w = r->sw = t->w;
@@ -2595,6 +2659,7 @@ static void rp_retire(int i) { /* its views and image once the GPU is done with 
     vk_defer_image(r->img, r->mem, k < r->nview ? r->view[k].v : VK_NULL_HANDLE,
                    k + 1 < r->nview ? r->view[k + 1].v : VK_NULL_HANDLE);
     memset(r, 0, sizeof *r);
+    g_rp_tchange++;
     for (c = 0; c < 8; c++)
         if (g_rp.col[c] == i) g_rp.col[c] = -1, g_rp.dirty = 1;
     if (g_rp.dep == i) g_rp.dep = -1, g_rp.dirty = 1;
@@ -2753,7 +2818,7 @@ static int rp_copy(VkDescriptorBufferInfo* bi, u64 gpu, u64 have, u64 size) { /*
 #define MIR_QUEUE  16384u
 #define MIR_BUDGET (64ull << 20) /* bytes copied a window */
 #define MIR_HOT    4             /* windows the GPU wrote it in that keep a block in the pool */
-#define MIR_CHUNK  (4ull << 20)  /* the write watch's unit of asking */
+#define MIR_GAP    8             /* unwatched blocks between two watched ones that the watch asks about with them */
 #define MIR_ARENA  (16ull << 20) /* memory for a sparse copy's blocks is taken in these */
 /* MIR_GPU: a block storage buffers the GPU writes are bound to (mir_own). Its copy is the truth and the pool is behind
    until it lands (own_merge), as Witch Time keeps compute-written buffers (runtime/nvn_vk_draw.c, "CB",
@@ -2771,7 +2836,6 @@ static struct {
     u8* hot;     /* windows it was written in, halved every so often */
     u8* at;      /* the last of them */
     u8* read;    /* read since it was last written */
-    u8* chunk;   /* per MIR_CHUNK: some block of it was copied */
     u8* bound;   /* per block of a sparse copy: it has memory */
     u64 size;    /* a sparse copy's size to the driver; 0: the copy is one whole allocation */
     u32 wseen;
@@ -2786,7 +2850,7 @@ static struct {
     u32 pool, blk;
 } g_mq[MIR_QUEUE];
 static u32 g_nmq;
-static u64 g_mir_bytes, g_mir_taken, g_mir_scan_ns;
+static u64 g_mir_bytes, g_mir_taken, g_mir_scan_ns, g_mir_scan_bytes, g_mir_scan_asks;
 static struct {
     u32 pool, blk;
 } g_lq[MIR_QUEUE];         /* GPU blocks to land now (own_land_now) */
@@ -2904,7 +2968,6 @@ static int mir_make(int i) {
     g_mir[i].hot = calloc(blocks, 1);
     g_mir[i].at = calloc(blocks, 1);
     g_mir[i].read = calloc(blocks, 1);
-    g_mir[i].chunk = calloc(g_import[i].size / MIR_CHUNK + 1, 1);
     g_mir[i].bound = calloc(blocks, 1);
     g_mir[i].snap = calloc(blocks, sizeof *g_mir[i].snap);
     g_mir[i].ofr = calloc(blocks, sizeof *g_mir[i].ofr);
@@ -2925,15 +2988,14 @@ static int mir_make(int i) {
                 vkDestroyBuffer(g_vk.dev, b, NULL);
         }
     }
-    if (!g_mir[i].st || !g_mir[i].hot || !g_mir[i].at || !g_mir[i].read || !g_mir[i].chunk || !g_mir[i].bound ||
-        !g_mir[i].snap || !g_mir[i].ofr || !g_mir[i].landing ||
+    if (!g_mir[i].st || !g_mir[i].hot || !g_mir[i].at || !g_mir[i].read || !g_mir[i].bound || !g_mir[i].snap ||
+        !g_mir[i].ofr || !g_mir[i].landing ||
         (!g_mir[i].buf && vmaCreateBuffer(g_vk.vma, &bci, &aci, &g_mir[i].buf, &g_mir[i].mem, NULL) != VK_SUCCESS)) {
         LOG("nvn-live: no video memory copy of a pool of %llu MiB\n", (unsigned long long)(g_import[i].size >> 20));
         free(g_mir[i].st);
         free(g_mir[i].hot);
         free(g_mir[i].at);
         free(g_mir[i].read);
-        free(g_mir[i].chunk);
         free(g_mir[i].bound);
         free(g_mir[i].snap);
         free(g_mir[i].ofr);
@@ -3082,12 +3144,7 @@ static u64 own_bsize(int p, u64 b) {
 static int mir_fill_block(int p, u64 b) {
     u64 off = b << MIR_SHIFT, size = own_bsize(p, b);
     VkBufferCopy r = {off, off, size};
-    if (!g_mir[p].chunk[off / MIR_CHUNK]) { /* its first block: the watch starts on it, before the copy */
-        u64 at = off / MIR_CHUNK * MIR_CHUNK, n = MIR_CHUNK;
-        if (at + n > g_import[p].size) n = g_import[p].size - at;
-        g_mir[p].chunk[off / MIR_CHUNK] = 1;
-        vk_written_since(GP(g_import[p].cpu + at), n, vk_ww_now());
-    }
+    vk_written_since(GP(g_import[p].cpu + off), size, vk_ww_now()); /* writes before the copy are in it (mir_watched) */
     if (g_mir[p].size && g_mir[p].bound[b] == 2) mir_bind_flush();
     if (g_mir[p].size && !g_mir[p].bound[b]) {
         VkDeviceMemory mem;
@@ -3238,6 +3295,7 @@ static void own_patch(void) {
            game's matched the snapshot (its exponent, often): a torn vertex flies off as a spike */
         while (i < bs && n < OWN_RUNS) {
             u64 start;
+            while (i + 64 <= bs && !memcmp(cur + i, s + i, 64)) i += 64;
             while (i + 8 <= bs && !memcmp(cur + i, s + i, 8)) i += 8;
             while (i < bs && !memcmp(cur + i, s + i, own_word(i, bs))) i += own_word(i, bs);
             if (i >= bs) break;
@@ -3369,8 +3427,11 @@ static void own_idle(void) {
         if (!g_mir[p].st || !g_mir[p].snap) continue;
         blocks = (g_import[p].size + (1u << MIR_SHIFT) - 1) >> MIR_SHIFT;
         for (b = 0; b < blocks && g_nil < OWN_IDLE; b++) {
+            const u8* at = memchr(g_mir[p].st + b, MIR_GPU, blocks - b);
             VkBufferCopy r;
-            if (g_mir[p].st[b] != MIR_GPU || g_mir[p].landing[b] || (u32)g_rp.frame - g_mir[p].ofr[b] < 2) continue;
+            if (!at) break;
+            b = (u64)(at - g_mir[p].st);
+            if (g_mir[p].landing[b] || (u32)g_rp.frame - g_mir[p].ofr[b] < 2) continue;
             r = (VkBufferCopy){b << MIR_SHIFT, (u64)g_nil << MIR_SHIFT, own_bsize(p, b)};
             vkCmdCopyBuffer(g_rp.cb, g_mir[p].buf, g_ib, 1, &r);
             g_mir[p].landing[b] = 1;
@@ -3380,6 +3441,12 @@ static void own_idle(void) {
         }
     }
 }
+/* a block whose CPU writes mir_cpu_wrote acts on: a copy to take back, a GPU block to patch, one read since it was
+   taken back to queue again. The others' pages aren't asked about, and a block is asked about once before its copy */
+static int mir_watched(int p, u64 b) {
+    u8 st = g_mir[p].st[b];
+    return st == MIR_VALID || st == MIR_GPU || (st == MIR_NONE && g_mir[p].read[b]);
+}
 /* a window opens: what the CPU wrote goes back to the pool, and the blocks asked for are copied. Under vk_lock, outside
    a pass */
 static void rp_mirror_window(void) {
@@ -3388,22 +3455,35 @@ static void rp_mirror_window(void) {
     int i, copied = 0;
     g_mir_window++;
     for (i = 0; i < g_nimport; i++) {
-        u64 c, chunks = (g_import[i].size + MIR_CHUNK - 1) / MIR_CHUNK;
+        u64 b, e, q, blocks = (g_import[i].size + (1u << MIR_SHIFT) - 1) >> MIR_SHIFT;
         u32 seen = g_mir[i].wseen;
         if (!g_mir[i].want || (!g_mir[i].buf && !mir_make(i))) continue;
-        /* only the chunks with blocks copied: the watch's cost goes with the range asked about */
-        for (c = 0; c < chunks && g_mir[i].want;) {
+        /* only the blocks a write changes something for: the watch's cost goes with the bytes asked about, about
+           10 ns a page, and each ask costs about as much as MIR_GAP blocks */
+        for (b = 0; b < blocks && g_mir[i].want; b = e) {
             u64 at, n;
             int w;
-            if (!g_mir[i].chunk[c]) {
-                c++;
+            if (b + 8 <= blocks) { /* eight blocks with nothing in the copy and not read: most of a pool */
+                u64 st, read;
+                memcpy(&st, g_mir[i].st + b, 8);
+                memcpy(&read, g_mir[i].read + b, 8);
+                if (!(st | read)) { /* MIR_NONE */
+                    e = b + 8;
+                    continue;
+                }
+            }
+            if (!mir_watched(i, b)) {
+                e = b + 1;
                 continue;
             }
-            at = c * MIR_CHUNK;
-            while (c < chunks && g_mir[i].chunk[c]) c++;
-            n = c * MIR_CHUNK - at;
+            for (e = b + 1, q = e; q < blocks && q - e <= MIR_GAP; q++)
+                if (mir_watched(i, q)) e = q + 1;
+            at = b << MIR_SHIFT;
+            n = (e << MIR_SHIFT) - at;
             if (at + n > g_import[i].size) n = g_import[i].size - at;
             g_mir_at = at;
+            g_mir_scan_bytes += n;
+            g_mir_scan_asks++;
             w = vk_written_since(GP(g_import[i].cpu + at), n, seen);
             if (w < 0) { /* no tracking: nothing can be known equal */
                 u64 b, blocks = (g_import[i].size + (1u << MIR_SHIFT) - 1) >> MIR_SHIFT;
@@ -3450,12 +3530,7 @@ static void rp_mirror_window(void) {
             g_ml[g_nml++].b = (VkSparseMemoryBind){off, whole, mem, at, 0};
             continue;
         }
-        if (!g_mir[p].chunk[off / MIR_CHUNK]) { /* its first block: the watch starts on it, before the copy */
-            u64 at = off / MIR_CHUNK * MIR_CHUNK, n = MIR_CHUNK;
-            if (at + n > g_import[p].size) n = g_import[p].size - at;
-            g_mir[p].chunk[off / MIR_CHUNK] = 1;
-            vk_written_since(GP(g_import[p].cpu + at), n, vk_ww_now());
-        }
+        vk_written_since(GP(g_import[p].cpu + off), size, vk_ww_now()); /* as mir_fill_block */
         {
             VkBufferCopy r = {off, off, size};
             if (!copied) rp_end_rendering();
@@ -3699,13 +3774,34 @@ static int rp_target_of(const u32* tic, u64 gva) {
         }
     }
     if (rp_debug() & 16 || (gva >= lo && gva < hi)) return -1; /* 16: no substitution */
-    for (k = 0; k < (u32)g_rp.nt; k++)
-        if (g_rp.t[k].gpu == gva && g_rp.t[k].w == w && g_rp.t[k].h == h) {
-            g_rp.t[k].used = g_rp.frame;
-            return (int)k;
-        }
-    return -1;
+    /* the answer kept by address and size until an image comes or goes (g_rp_tchange) */
+    static struct {
+        u64 gva;
+        u32 w, h, change;
+        int at;
+    } memo[512];
+    k = (u32)(((gva >> 8 ^ w << 16 ^ h) * 0x9E3779B97F4A7C15ull) >> 55);
+    if (memo[k].gva != gva || memo[k].w != w || memo[k].h != h || memo[k].change != g_rp_tchange) {
+        int i;
+        for (i = 0; i < g_rp.nt && (g_rp.t[i].gpu != gva || g_rp.t[i].w != w || g_rp.t[i].h != h); i++) {}
+        memo[k].gva = gva;
+        memo[k].w = w;
+        memo[k].h = h;
+        memo[k].change = g_rp_tchange;
+        memo[k].at = i < g_rp.nt ? i : -1;
+    }
+    if (memo[k].at >= 0) g_rp.t[memo[k].at].used = g_rp.frame;
+    return memo[k].at;
 }
+/* rp_tex_ready's lookups, which the stage's set takes over: its module, and a texture's place in g_tc (its key there)
+   and its image of the replay's. Used once, and only while both still hold what they did */
+static struct {
+    int mod;
+    const NvnStageBind* b;
+    u32 change;
+    int slot[SH_MAXTEX], target[SH_MAXTEX];
+    u64 key[SH_MAXTEX];
+} g_ready[5];
 /* a stage's descriptor set for the replay; 0 with *why when a binding can't be made */
 /* SNX_NVN_REPLAY_DEBUG: 1 no culling, 2 no depth test, 4 no scissor, 8 no alpha test, 16 textures of this frame's
    targets from the renderer instead of the replay's images, 32 depth EQUAL as LEQUAL, 64 no compute, 128 constant
@@ -3780,9 +3876,14 @@ static int rp_neutral(int mod, char kind, u32 slot) {
     return -1;
 }
 static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorSet* set, const char** why) {
-    static VkWriteDescriptorSet w[SNX_VKB_END];
-    static VkDescriptorBufferInfo bi[SNX_VKB_END];
-    static VkDescriptorImageInfo ii[SNX_VKB_END];
+    u16 wb[SNX_VKB_END]; /* the bindings written */
+    VkDescriptorType wt[SNX_VKB_END];
+    static struct {
+        VkDescriptorBufferInfo bi[SNX_VKB_END];
+        VkDescriptorImageInfo ii[SNX_VKB_END];
+    } info; /* what a module's template reads */
+    VkDescriptorBufferInfo* bi = info.bi;
+    VkDescriptorImageInfo* ii = info.ii;
     const ShaderInfo* si = &g_mod[mod].si;
     u64 salign = g_vk.props.limits.minStorageBufferOffsetAlignment, sb_addr[16] = {0}, sb_size[16] = {0}, off;
     u32 i, n = 0, base = b->nvn_stage == 5 ? 0x310 : 0x110 + 0x100 * g_hw_stage[b->nvn_stage % 6];
@@ -3792,13 +3893,10 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
     float* rs_slots = NULL;
     u32 rs_size = 0;
     u64 t_alloc;
+    int vs = shader_vk_set(stage) % 5, ready = g_ready[vs].mod == mod && g_ready[vs].b == b;
+    g_ready[vs].b = NULL;
     if (g_rp.live) vk_cmd(); /* the frame starts before staging is taken from it (the set is allocated at the end) */
-#define WB(binding, type)                                                                                              \
-    (w[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,                                  \
-                                     .dstBinding = (binding),                                                          \
-                                     .descriptorCount = 1,                                                             \
-                                     .descriptorType = (type),                                                         \
-                                     .pBufferInfo = &bi[binding]})
+#define WB(binding, type) (wb[n] = (u16)(binding), wt[n++] = (type))
     for (i = 0; i < (u32)si->ngbuf && i < 16; i++) { /* storage buffers: from the bound range's aligned start */
         u32 k = (si->gbuf_cbuf_off[i] - base) / 16;
         u64 at, delta;
@@ -3894,7 +3992,6 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
         }
         WB(SNX_VKB_RS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER); /* bi[SNX_VKB_RS] once rs is complete, below */
     }
-#undef WB
     for (i = 0; i < (u32)nt; i++) {
         const ShTex* st = &si->tex[i];
         ShTex plain;
@@ -3910,10 +4007,17 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
             st = &plain;
         }
         num = st->flags & 1 ? 1 : st->shadow || !(si->tex_int_mask >> i & 1) ? 0 : (si->tex_sint_mask >> i & 1) ? 2 : 1;
-        if (!tex_handle(b, st, &handle, why) || !tex_get(b, handle, st, num, 0, &slot, why)) return 0;
+        slot = ready ? g_ready[vs].slot[i] : -1;
+        if (slot < 0 || g_tc[slot].key != g_ready[vs].key[i] || g_tc[slot].gen != g_tgen) {
+            if (!tex_handle(b, st, &handle, why) || !tex_get(b, handle, st, num, 0, &slot, why)) return 0;
+            target = -2;
+        } else
+            target = g_ready[vs].change == g_rp_tchange ? g_ready[vs].target[i] : -2;
         view = g_tc[slot].view;
-        gva = ((u64)(g_tc[slot].tic[2] & 0xFFFF) << 32) | g_tc[slot].tic[1];
-        target = rp_target_of(g_tc[slot].tic, gva);
+        if (target == -2) {
+            gva = ((u64)(g_tc[slot].tic[2] & 0xFFFF) << 32) | g_tc[slot].tic[1];
+            target = rp_target_of(g_tc[slot].tic, gva);
+        }
         if (g_rp.debug_frame && target >= 0) /* SNX_NVN_LIVE_DUMP's frame: what each draw samples of the host's */
             LOG("nvn-live: draw %llu stage %d tex %u: image %d (GPU %llx, format %d), bound %d, copy %d, TIC %08x "
                 "%08x, view type %d, colour %d %d depth %d (%ux%u)\n",
@@ -3979,11 +4083,7 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
         }
         if (!view) return *why = "no view", 0;
         ii[SNX_VKB_TEX + i] = (VkDescriptorImageInfo){g_tc[slot].smp, view, layout};
-        w[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                        .dstBinding = SNX_VKB_TEX + i,
-                                        .descriptorCount = 1,
-                                        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                                        .pImageInfo = &ii[SNX_VKB_TEX + i]};
+        WB(SNX_VKB_TEX + i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER);
     }
     for (i = 0; i < (u32)si->nimg && i < 8; i++) {
         /* storage images: the replay's image of that address (made from the descriptor when no draw made it), so the
@@ -4014,12 +4114,10 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
                        VK_IMAGE_ASPECT_COLOR_BIT, NULL, 0);
         if (!view) return *why = "image: no view", 0;
         ii[SNX_VKB_IMG + i] = (VkDescriptorImageInfo){VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
-        w[n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                                        .dstBinding = SNX_VKB_IMG + i,
-                                        .descriptorCount = 1,
-                                        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                                        .pImageInfo = &ii[SNX_VKB_IMG + i]};
+        WB(SNX_VKB_IMG + i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
     }
+#undef WB
+#define WB_IMAGE(q) (wt[q] == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || wt[q] == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
     if (rs_size) { /* staged once while the scales stay the same in the frame */
         static float rs_last[4 * (1 + SH_MAXTEX)];
         static VkDescriptorBufferInfo rs_bi;
@@ -4042,38 +4140,67 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
             VkDescriptorBufferInfo bi[SNX_VKB_END];
             VkDescriptorImageInfo ii[SNX_VKB_END];
         } last[5];
-        int vs = shader_vk_set(stage) % 5,
-            same = g_rp.live && last[vs].set && last[vs].frame == vk_frame_id() && last[vs].n == n;
+        static u32 timed;
+        int same = g_rp.live && last[vs].set && last[vs].frame == vk_frame_id() && last[vs].n == n;
         u32 q;
         for (q = 0; q < n && same; q++) {
-            u32 bd = w[q].dstBinding;
-            same = last[vs].bind[q] == bd && (w[q].pImageInfo ? last[vs].ii[q].sampler == ii[bd].sampler &&
-                                                                    last[vs].ii[q].imageView == ii[bd].imageView &&
-                                                                    last[vs].ii[q].imageLayout == ii[bd].imageLayout
-                                                              : !memcmp(&last[vs].bi[q], &bi[bd], sizeof bi[bd]));
+            u32 bd = wb[q];
+            same = last[vs].bind[q] == bd && (WB_IMAGE(q) ? last[vs].ii[q].sampler == ii[bd].sampler &&
+                                                                last[vs].ii[q].imageView == ii[bd].imageView &&
+                                                                last[vs].ii[q].imageLayout == ii[bd].imageLayout
+                                                          : !memcmp(&last[vs].bi[q], &bi[bd], sizeof bi[bd]));
         }
         g_set_reused += same;
         if (same) {
             *set = last[vs].set;
             return 1;
         }
-        t_alloc = plat_ns();
-        if (!rp_set_alloc(g_vk_dslayout[shader_vk_set(stage)], set)) return *why = "descriptor pools used up", 0;
-        for (q = 0; q < n; q++) w[q].dstSet = *set;
-        vkUpdateDescriptorSets(g_vk.dev, n, w, 0, NULL);
-        g_dp[DP_SET_VK] += plat_ns() - t_alloc;
+        t_alloc = timed++ & 7 ? 0 : vk_nvn_ns(); /* one set in 8 */
+        if (!rp_set_alloc(vs, set)) return *why = "descriptor pools used up", 0;
+        { /* a module writes the same bindings every time: one template for it, made at its first draw */
+            static VkDescriptorUpdateTemplate tmpl[MODULES];
+            static u16 tn[MODULES];
+            if (!tmpl[mod] || tn[mod] != n) {
+                VkDescriptorUpdateTemplateEntry e[SNX_VKB_END];
+                VkDescriptorUpdateTemplateCreateInfo ti = {
+                    .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+                    .descriptorUpdateEntryCount = n,
+                    .pDescriptorUpdateEntries = e,
+                    .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_DESCRIPTOR_SET,
+                    .descriptorSetLayout = g_vk_dslayout[vs]};
+                for (q = 0; q < n; q++)
+                    e[q] = (VkDescriptorUpdateTemplateEntry){.dstBinding = wb[q],
+                                                             .descriptorCount = 1,
+                                                             .descriptorType = wt[q],
+                                                             .offset = q * sizeof(VkDescriptorImageInfo)};
+                tn[mod] = (u16)n;
+                tmpl[mod] = VK_NULL_HANDLE;
+                if (n && !VK_OK(vkCreateDescriptorUpdateTemplate(g_vk.dev, &ti, NULL, &tmpl[mod])))
+                    return *why = "no descriptor update template", 0;
+            }
+            if (n) {
+                u8 packed[SNX_VKB_END * sizeof(VkDescriptorImageInfo)];
+                _Static_assert(sizeof *ii == sizeof *bi, "a descriptor's data has one size");
+                for (q = 0; q < n; q++)
+                    memcpy(packed + q * sizeof *ii, WB_IMAGE(q) ? (const void*)&ii[wb[q]] : (const void*)&bi[wb[q]],
+                           sizeof *ii);
+                vk_defer_set(*set, tmpl[mod], packed, n * sizeof *ii);
+            }
+        }
+        if (t_alloc) g_dp[DP_SET_VK] += 8 * (vk_nvn_ns() - t_alloc);
         last[vs].set = g_rp.live ? *set : VK_NULL_HANDLE;
         last[vs].frame = vk_frame_id();
         last[vs].n = n;
         for (q = 0; q < n; q++) {
-            u32 bd = w[q].dstBinding;
+            u32 bd = wb[q];
             last[vs].bind[q] = bd;
-            if (w[q].pImageInfo)
+            if (WB_IMAGE(q))
                 last[vs].ii[q] = ii[bd];
             else
                 last[vs].bi[q] = bi[bd];
         }
     }
+#undef WB_IMAGE
     return 1;
 }
 /* Live frames record into the renderer's command buffer: what a stage's textures need (an upload, a layout change)
@@ -4118,7 +4245,10 @@ static void rp_feedback_copy(int i) {
 }
 static void rp_tex_ready(int mod, const NvnStageBind* b) {
     const ShaderInfo* si = &g_mod[mod].si;
-    int nt = si->ntex > SH_MAXTEX ? SH_MAXTEX : si->ntex, i, slot;
+    int nt = si->ntex > SH_MAXTEX ? SH_MAXTEX : si->ntex, i, slot, vs = shader_vk_set(si->stage) % 5;
+    g_ready[vs].mod = mod;
+    g_ready[vs].b = b;
+    g_ready[vs].change = g_rp_tchange;
     for (i = 0; i < nt; i++) {
         const ShTex* st = &si->tex[i];
         const char* why = NULL;
@@ -4127,6 +4257,7 @@ static void rp_tex_ready(int mod, const NvnStageBind* b) {
         int num, target;
         u64 gva;
         Surf* t;
+        g_ready[vs].slot[i] = -1;
         if (st->flags & (SNX_TEX_INDEXED | 2)) continue;
         if (st->shadow && (si->tex_dc_color_mask >> i & 1)) {
             plain = *st;
@@ -4138,6 +4269,9 @@ static void rp_tex_ready(int mod, const NvnStageBind* b) {
         t = g_tc[slot].t;
         gva = ((u64)(g_tc[slot].tic[2] & 0xFFFF) << 32) | g_tc[slot].tic[1];
         target = rp_target_of(g_tc[slot].tic, gva);
+        g_ready[vs].slot[i] = slot;
+        g_ready[vs].key[i] = g_tc[slot].key;
+        g_ready[vs].target[i] = target;
         if (target >= 0 && g_rp.fs_src < 0 && si->stage == ST_FS) g_rp.fs_src = target;
         if (target < 0 && si->stage == ST_FS && (g_tc[slot].tic[0] & 0x7F) == 0x1D) { /* R8 from guest memory */
             u32 tw = (g_tc[slot].tic[4] & 0xFFFF) + 1, th = (g_tc[slot].tic[5] & 0xFFFF) + 1;
@@ -4428,17 +4562,17 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
     float pc[8] = {0};
     int made, s, dl;
     u32 b;
+    u64 t_pipe, t_tex, t_set, t_buf, t_cmd; /* each part ends where the next begins */
     NvnPipe* p;
     if (!g_rp.on) return;
     rp_fsr_restore();
     g_rp.draws++;
     g_rp.fr_draws++;
     rp_chunk();
-    {
-        u64 tp = plat_ns();
-        p = pipe_get(d, &made);
-        g_dp[DP_PIPE] += plat_ns() - tp;
-    }
+    t_pipe = vk_nvn_ns();
+    p = pipe_get(d, &made);
+    t_tex = vk_nvn_ns();
+    g_dp[DP_PIPE] += t_tex - t_pipe;
     if (p && __atomic_load_n(&p->pending, __ATOMIC_ACQUIRE)) {
         u64 t0 = plat_ns(), waited;
         u32 ahead = pipe_front(p);
@@ -4466,6 +4600,7 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
             if (area > g_rp.fr_deferred_area) g_rp.fr_deferred_area = area;
             return;
         }
+        t_tex = vk_nvn_ns();
     }
     if (g_rp.debug_frame) /* a captured frame: what each draw is */
         LOG("nvn-live: draw %llu: shaders vs %08x fs %08x (gs %08x), kind %d prim %u count %u inst %u; colour fmt %u "
@@ -4499,22 +4634,16 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
     if (call->kind == 3 && !g_vk.has_indirect_count) RSKIP("indirect count unavailable");
     g_rp.fs_src = -1;
     g_rp.movie = 0;
-    {
-        u64 tp = plat_ns(), tq;
-        if (g_rp.live)
-            for (s = 0; s < 5; s++)
-                if (d->mod[s] >= 0) rp_tex_ready(d->mod[s], &bind[s]);
-        tq = plat_ns();
-        g_dp[DP_TEX] += tq - tp;
-        if (rp_final_draw(y, call)) rp_fsr_begin();
+    if (g_rp.live)
         for (s = 0; s < 5; s++)
-            if (d->mod[s] >= 0 && !rp_stage_set(d->mod[s], &bind[s], st_of[s], &set[s], &why)) {
-                g_dp[DP_SET] += plat_ns() - tq;
-                RSKIP(why);
-            }
-        g_dp[DP_SET] += plat_ns() - tq;
-    }
-    u64 t_buf = plat_ns();
+            if (d->mod[s] >= 0) rp_tex_ready(d->mod[s], &bind[s]);
+    t_set = vk_nvn_ns();
+    g_dp[DP_TEX] += t_set - t_tex;
+    if (rp_final_draw(y, call)) rp_fsr_begin();
+    for (s = 0; s < 5; s++)
+        if (d->mod[s] >= 0 && !rp_stage_set(d->mod[s], &bind[s], st_of[s], &set[s], &why)) RSKIP(why);
+    t_buf = vk_nvn_ns();
+    g_dp[DP_SET] += t_buf - t_set;
     if (g_pt.open && d->mod[4] >= 0) g_pt.mod = d->mod[4];
     for (b = 0; b < p->nbind; b++) {
         u32 st = p->bstream[b];
@@ -4570,15 +4699,30 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
                 RSKIP("draw count outside the pools");
         }
     }
-    u64 t_cmd = plat_ns();
+    t_cmd = vk_nvn_ns();
     g_dp[DP_BUF] += t_cmd - t_buf;
     rp_begin();
     if (g_rpd.pipe != p->p) vkCmdBindPipeline(g_rp.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->p);
-    for (s = 0; s < 5; s++)
-        if (set[s])
-            vkCmdBindDescriptorSets(g_rp.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk_playout,
-                                    (u32)shader_vk_set(st_of[s]), 1, &set[s], 0, NULL);
-    if (p->nbind) vkCmdBindVertexBuffers2(g_rp.cb, 0, p->nbind, vb, vo, NULL, vs);
+    { /* the sets that changed, neighbours (a vertex and a fragment stage's) in one call */
+        VkDescriptorSet by[5] = {0};
+        u32 k, e;
+        for (s = 0; s < 5; s++)
+            if (set[s]) by[shader_vk_set(st_of[s])] = set[s];
+        for (k = 0; k < 5; k = e + 1) {
+            for (e = k; e < 5 && by[e] && by[e] != g_rpd.set[e]; e++) g_rpd.set[e] = by[e];
+            if (e > k)
+                vkCmdBindDescriptorSets(g_rp.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_vk_playout, k, e - k, &by[k], 0,
+                                        NULL);
+        }
+    }
+    if (p->nbind > g_rpd.nvb || memcmp(vb, g_rpd.vb, p->nbind * sizeof *vb) ||
+        memcmp(vo, g_rpd.vo, p->nbind * sizeof *vo) || memcmp(vs, g_rpd.vs, p->nbind * sizeof *vs)) {
+        vkCmdBindVertexBuffers2(g_rp.cb, 0, p->nbind, vb, vo, NULL, vs);
+        memcpy(g_rpd.vb, vb, p->nbind * sizeof *vb);
+        memcpy(g_rpd.vo, vo, p->nbind * sizeof *vo);
+        memcpy(g_rpd.vs, vs, p->nbind * sizeof *vs);
+        if (p->nbind > g_rpd.nvb) g_rpd.nvb = p->nbind;
+    }
     if (ib && (g_rpd.ib != ib || g_rpd.io != io || g_rpd.it != call->index_type)) {
         vkCmdBindIndexBuffer(g_rp.cb, ib, io, call->index_type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
         g_rpd.ib = ib;
@@ -4617,7 +4761,7 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
     g_rp.drawn++;
     g_rp.kinds[call->kind & 3]++;
     if (g_rp.fsr_win) rp_fsr_end();
-    g_dp[DP_CMD] += plat_ns() - t_cmd;
+    g_dp[DP_CMD] += vk_nvn_ns() - t_cmd;
 }
 static void rp_dispatch_body(int mod, const NvnStageBind* b, u32 x, u32 y, u32 z, u64 indirect) {
     VkDescriptorSet set;
@@ -4767,39 +4911,39 @@ static struct {
 } g_rb[RP_TARGETS];
 /* SNX_NVN_CAPTURE_LAYER=k: captures save layer k of an array target (its last when it has fewer), not layer 0 */
 void vk_nvn_replay_targets(const NvnTarget* color, u32 n, const NvnTarget* depth) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_targets_body(color, n, depth);
-    g_rpt[RPT_TARGETS] += plat_ns() - t0;
+    g_rpt[RPT_TARGETS] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_draw(const NvnPipeDesc* d, const NvnStageBind* bind, const NvnDrawDyn* y, const NvnDrawCall* call) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_draw_body(d, bind, y, call);
-    g_rpt[RPT_DRAW] += plat_ns() - t0;
+    g_rpt[RPT_DRAW] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_dispatch(int mod, const NvnStageBind* b, u32 x, u32 y, u32 z, u64 indirect) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_dispatch_body(mod, b, x, y, z, indirect);
-    g_rpt[RPT_DISPATCH] += plat_ns() - t0;
+    g_rpt[RPT_DISPATCH] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_buffer(u64 src, u64 dst, u64 size, u32 value) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_buffer_body(src, dst, size, value);
-    g_rpt[RPT_COPY] += plat_ns() - t0;
+    g_rpt[RPT_COPY] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_update(u64 dst, const void* data, u32 size) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_update_body(dst, data, size);
-    g_rpt[RPT_COPY] += plat_ns() - t0;
+    g_rpt[RPT_COPY] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_clear_color(u32 index, const float* rgba, u32 mask, const NvnDrawDyn* y) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_clear_color_body(index, rgba, mask, y);
-    g_rpt[RPT_CLEAR] += plat_ns() - t0;
+    g_rpt[RPT_CLEAR] += vk_nvn_ns() - t0;
 }
 void vk_nvn_replay_clear_depth(float depth, int depth_mask, u32 stencil, u32 stencil_mask, const NvnDrawDyn* y) {
-    u64 t0 = plat_ns();
+    u64 t0 = vk_nvn_ns();
     rp_clear_depth_body(depth, depth_mask, stencil, stencil_mask, y);
-    g_rpt[RPT_CLEAR] += plat_ns() - t0;
+    g_rpt[RPT_CLEAR] += vk_nvn_ns() - t0;
 }
 static u32 rp_cap_layer(const RpTarget* t) {
     static int k = -1;
@@ -4920,6 +5064,7 @@ int vk_nvn_live_start(void) {
     int i;
     if (g_rp.on) return 0;
     memset(&g_rp, 0, sizeof g_rp);
+    g_rp_tchange++;
     g_nrpw = g_rpw_full = 0;
     g_rp.dep = -1;
     for (i = 0; i < 8; i++) g_rp.col[i] = -1;
@@ -5009,6 +5154,7 @@ void vk_nvn_live_window(int open) {
         u64 t0 = plat_ns();
         vk_lock();
         g_rp.win_start = plat_ns();
+        rp_tick_scale();
         g_rp.fr_lock += g_rp.win_start - t0;
         if (!g_rp.fr_first) {
             g_rp.fr_first = g_rp.win_start;
@@ -5072,6 +5218,8 @@ void vk_nvn_live_real(void) {
        about 90 ms a 350 Mpx frame, where the budget spread it over a spell of slow frames of null textures */
     g_vk_tex_budget = (u64)(e ? atoi(e) : 0) * 1000000;
 }
+u64 vk_nvn_gate(void) { return vk_last_submit(); }
+int vk_nvn_gate_done(u64 gate) { return vk_submit_done(gate); }
 void vk_nvn_live_fence(void) {
     if (g_rp.debug_frame)
         LOG("nvn-live: command buffer fence at draw %llu, %.2f ms into the window\n", (unsigned long long)g_rp.draws,
@@ -5304,14 +5452,15 @@ void vk_nvn_live_stats(u64 frames) {
             }
         }
         LOG("nvn-live: video memory copies: reads %.1f%% from them (%llu, %llu from the pools), %llu of %llu blocks there, "
-            "%llu kept in the pools, %llu MiB copied, %llu blocks taken back, tracking %.2f ms a frame; bound %llu MiB, "
+            "%llu kept in the pools, %llu MiB copied, %llu blocks taken back, tracking %.2f ms a frame (%.1f MiB in %.0f asks); bound %llu MiB, "
             "binding %.1f ms, %llu ranges asked later since the start\n",
             100.0 * (double)g_mir_hits / (double)(g_mir_hits + g_mir_miss), (unsigned long long)g_mir_hits,
             (unsigned long long)g_mir_miss, (unsigned long long)valid, (unsigned long long)blocks,
             (unsigned long long)hot, (unsigned long long)(g_mir_bytes >> 20), (unsigned long long)g_mir_taken,
-            (double)g_mir_scan_ns / 6e8, (unsigned long long)(g_mir_bound >> 4), (double)g_mir_bind_ns / 1e6,
-            (unsigned long long)g_mir_ranges);
-        g_mir_hits = g_mir_miss = g_mir_bytes = g_mir_taken = g_mir_scan_ns = g_mir_bind_ns = 0;
+            (double)g_mir_scan_ns / 6e8, (double)g_mir_scan_bytes / 6e2 / 1048576.0, (double)g_mir_scan_asks / 6e2,
+            (unsigned long long)(g_mir_bound >> 4), (double)g_mir_bind_ns / 1e6, (unsigned long long)g_mir_ranges);
+        g_mir_hits = g_mir_miss = g_mir_bytes = g_mir_taken = g_mir_scan_ns = g_mir_scan_bytes = g_mir_scan_asks =
+            g_mir_bind_ns = 0;
         if (g_own_made || g_own_n)
             LOG("nvn-live: GPU-written storage buffers: %u blocks in video memory now (%llu MiB), %llu taken (%llu MiB "
                 "filled), %llu not (no memory), landed %llu at once and %llu idle (%llu MiB, %.1f ms waiting), %llu "

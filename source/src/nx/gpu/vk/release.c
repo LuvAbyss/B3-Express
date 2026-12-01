@@ -11,6 +11,7 @@
    still land at the release (vk_gfx_image_land). */
 #include <string.h>
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
@@ -22,6 +23,7 @@ typedef struct {
     u64 gva;   /* the payload's address, or 0 for a syncpoint increment */
     u32 id, len;
     u8 data[16];
+    int host; /* needs no vk_lock (host_free) */
     /* samples: a samples-passed report of query.c's counter qch, whose value is the count of its segments [qfirst,
        qend), known once the gate is done. data holds the timestamp after it. Its gate is the submit being recorded when
        it came, which whoever needs the release submits (submit_through), and the end of the GPFIFO submission */
@@ -39,6 +41,36 @@ static PMutex g_rlock = PMUTEX_INIT;
 static PCond g_rcv;
 static int g_rthread;
 
+/* Release-only mode (the NVN host path): the stream leaves no result to land, and a window holds vk_lock for as long as
+   it is recorded, while the release of the window before it comes due. Nothing pending, a release needs no vk_lock: it
+   is queued, waited for and performed under g_rlock alone */
+static u64 g_host_gate;
+static int host_free(void) {
+    return g_gpu_release_only == 1 && !g_gpu_stream_keep && !vk_buf_pending_any() && !g_gfx_img_any && !g_cs_any;
+}
+static void host_perform(const Release* r) { /* g_rlock held */
+    if (r->gva)
+        gmem_write_raw(r->gva, r->data, r->len);
+    else
+        syncpt_incr(r->id);
+}
+/* the oldest release, when it is such a one */
+static int host_release_one(void) {
+    int did = 0;
+    pm_lock(&g_rlock);
+    if (g_rtail != g_rhead) {
+        const Release* r = &g_rq[g_rtail % RQ_N];
+        if (r->host && host_free() && vk_submit_done(r->gate)) {
+            host_perform(r);
+            if (!r->gva && r->id < SYNC_N) g_rincr[r->id]--;
+            g_rtail++;
+            if (g_rtail == g_rhead) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
+            did = 1;
+        }
+    }
+    pm_unlock(&g_rlock);
+    return did;
+}
 static void perform(Release* r) {
     if (r->samples) { /* the count, as the report's structure size says: one word, or the value and the timestamp */
         u64 v = vk_query_value(r->qch, r->qfirst, r->qend);
@@ -72,14 +104,17 @@ static void release_through(u64 gate, u64 cgate) {
         }
         r = g_rq[g_rtail % RQ_N];
         g_rtail++;
-        if (!r.gva) {
+        if (r.host) {
+            host_perform(&r);
+            if (!r.gva && r.id < SYNC_N) g_rincr[r.id]--;
+        } else if (!r.gva) {
             /* release_value sees the transfer from queued to completed atomically. */
             perform(&r);
             if (r.id < SYNC_N) g_rincr[r.id]--;
         }
         if (g_rtail == g_rhead) __atomic_store_n(&g_gpu_releases, 0, __ATOMIC_RELEASE);
         pm_unlock(&g_rlock);
-        if (r.gva) perform(&r);
+        if (r.gva && !r.host) perform(&r);
     }
     vk_unlock();
 }
@@ -94,6 +129,7 @@ static void release_thread(void* p) {
         pm_unlock(&g_rlock);
         vk_wait_submit(gate);
         vk_compute_wait(cgate);
+        if (host_release_one()) continue;
         release_through(gate, cgate);
     }
 }
@@ -104,11 +140,40 @@ static void submit_through(u64 gate) {
 }
 /* The NVN host path's last submit: a release of the stream comes after that work, which is not in the renderer's
    pending results, so it can't be performed before that submit is done */
-static u64 g_host_gate;
 void vk_release_host_gate(u64 gate) { g_host_gate = gate; }
+static void release_queue(Release* r) { /* g_rlock held, room in the queue */
+    /* Gates cover the entire queued prefix even if ordinary reads already landed
+       the batches belonging to earlier releases. */
+    if (g_rhead != g_rtail) {
+        const Release* prev = &g_rq[(g_rhead - 1) % RQ_N];
+        if (r->gate < prev->gate) r->gate = prev->gate;
+        if (r->cgate < prev->cgate) r->cgate = prev->cgate;
+    }
+    g_rq[g_rhead % RQ_N] = *r;
+    g_rhead++;
+    if (!r->gva && r->id < SYNC_N) g_rincr[r->id]++;
+    __atomic_store_n(&g_gpu_releases, 1, __ATOMIC_RELEASE);
+    if (g_rthread) pc_broadcast(&g_rcv);
+}
 /* r once everything recorded before it has landed: now, when nothing is pending or queued */
 static void release(Release* r) {
     int queued;
+    if (!r->samples && host_free()) {
+        pm_lock(&g_rlock);
+        if (g_rhead == g_rtail && vk_submit_done(g_host_gate)) {
+            host_perform(r);
+            pm_unlock(&g_rlock);
+            return;
+        }
+        if (g_rthread && g_rhead - g_rtail < RQ_N) {
+            r->host = 1;
+            r->gate = g_host_gate;
+            release_queue(r);
+            pm_unlock(&g_rlock);
+            return;
+        }
+        pm_unlock(&g_rlock);
+    }
     vk_lock();
     vk_gfx_image_land();
     r->cgate = vk_compute_put_aside();
@@ -136,23 +201,12 @@ static void release(Release* r) {
         release_through(oldest, coldest);
         pm_lock(&g_rlock);
     }
-    /* Gates cover the entire queued prefix even if ordinary reads already landed
-       the batches belonging to earlier releases. */
-    if (g_rhead != g_rtail) {
-        const Release* prev = &g_rq[(g_rhead - 1) % RQ_N];
-        if (r->gate < prev->gate) r->gate = prev->gate;
-        if (r->cgate < prev->cgate) r->cgate = prev->cgate;
-    }
-    g_rq[g_rhead % RQ_N] = *r;
-    g_rhead++;
-    if (!r->gva && r->id < SYNC_N) g_rincr[r->id]++;
-    __atomic_store_n(&g_gpu_releases, 1, __ATOMIC_RELEASE);
+    release_queue(r);
     if (!g_rthread) {
         pc_init(&g_rcv);
         g_rthread = 1;
         if (plat_thread(release_thread, NULL, (size_t)1 << 20)) fatal("could not start the GPU release thread");
     }
-    pc_broadcast(&g_rcv);
     pm_unlock(&g_rlock);
     vk_unlock();
 }
@@ -168,10 +222,11 @@ void vk_release_write(u64 gva, const void* data, u32 len) {
 /* the GPFIFO submission ended or waits: a release still gated on the submit being recorded goes to the GPU, as the
    guest may look at it now */
 void vk_release_submit(void) {
-    vk_lock();
     pm_lock(&g_rlock);
     u64 gate = g_rhead != g_rtail ? g_rq[(g_rhead - 1) % RQ_N].gate : 0; /* the gates only grow */
     pm_unlock(&g_rlock);
+    if (gate <= vk_last_submit()) return; /* submitted already: no need of vk_lock, which a window holds */
+    vk_lock();
     submit_through(gate);
     vk_unlock();
 }
@@ -217,6 +272,16 @@ static void release_match(u64 gva, u64 len, u32 id, int all) {
     u64 gate = 0, cgate = 0;
     int found = 0;
     if (vk_result_landing()) return;
+    if (!all && host_free()) { /* most reads concern none of them: no vk_lock then, which a window holds */
+        pm_lock(&g_rlock);
+        for (u64 i = g_rtail; i < g_rhead && !found; i++) {
+            const Release* r = &g_rq[i % RQ_N];
+            found = !r->host || (len ? release_overlaps(r, gva, len) : !r->gva && r->id == id);
+        }
+        pm_unlock(&g_rlock);
+        if (!found) return;
+        found = 0;
+    }
     vk_lock();
     pm_lock(&g_rlock);
     for (u64 i = g_rtail; i < g_rhead; i++) {

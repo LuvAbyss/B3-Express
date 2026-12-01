@@ -10,6 +10,20 @@ typedef struct {
     SpvEmitter emit;
     u32 u32_type, f32_type, f16_type, f64_type, bool_type, zero, true_value, false_value, glsl;
     u32 reg[255];
+    /* Each register's value in the block being written, so that reading it again takes no load: the value, a bitcast
+       of it to alt_type, and the emitter's block they were made in. Stores stay where they were, so the variables
+       hold every value at a block's end and the driver sees the same memory as before */
+    u32 reg_val[255], reg_alt[255], reg_alt_type[255], reg_block[255];
+    u8* ftz; /* a bit per id: values with no subnormal (float_ftz's, and reads of registers not tainted) */
+    size_t ftz_bytes;
+    /* Registers that may hold a subnormal on the per-instruction FTZ path: written by anything but an FTZ float
+       instruction whose result is flushed. A float read of one that isn't is flushed already */
+    u8 tainted[256];
+    int taint_known;
+    int ftz_float; /* the module preserves signed zeros (SignedZeroInfNanPreserve): float_ftz flushes with a float test */
+    /* A pure instruction's guard while it is translated: it runs unguarded and each register, predicate and flag it
+       writes keeps its old value where the guard is false, in place of a branch around it. 0 otherwise */
+    u32 guard;
     u32 pred[7];
     u32 cc_c, cc_o, cc_z, cc_s;
     u32 cbuf[18], cbuf_pointer[18];
@@ -45,11 +59,43 @@ int g_shader_tessellation = 1;
 int g_shader_clock_scopes;
 
 static u32 reg_read(DirectCtx* c, u32 r) {
-    return r >= 255 ? c->zero : spv_emit_load(&c->emit, c->u32_type, c->reg[r]);
+    if (r >= 255) return c->zero;
+    if (c->reg_val[r] && c->reg_block[r] == c->emit.block) return c->reg_val[r];
+    c->reg_val[r] = spv_emit_load(&c->emit, c->u32_type, c->reg[r]);
+    c->reg_block[r] = c->emit.block;
+    c->reg_alt_type[r] = 0;
+    return c->reg_val[r];
 }
 
 static void reg_write(DirectCtx* c, u32 r, u32 value) {
-    if (r < 255) spv_emit_store(&c->emit, c->reg[r], value);
+    if (r >= 255) return;
+    if (c->guard) value = spv_emit_select(&c->emit, c->u32_type, c->guard, value, reg_read(c, r));
+    spv_emit_store(&c->emit, c->reg[r], value);
+    c->reg_val[r] = value;
+    c->reg_block[r] = c->emit.block;
+    c->reg_alt_type[r] = 0;
+}
+
+/* value, of another 32-bit type, stored as the register's bits: a read of that type in the block takes value back */
+static void reg_write_as(DirectCtx* c, u32 r, u32 value, u32 type) {
+    reg_write(c, r, spv_emit_bitcast(&c->emit, c->u32_type, value));
+    if (r < 255 && !c->guard) { /* a guarded write's bits are a select of value's, not value's */
+        c->reg_alt[r] = value;
+        c->reg_alt_type[r] = type;
+    }
+}
+
+/* the register's bits as another 32-bit type, bitcast once a block */
+static void ftz_mark(DirectCtx* c, u32 value);
+static u32 reg_read_as(DirectCtx* c, u32 r, u32 type) {
+    u32 bits = reg_read(c, r);
+    if (r >= 255) return spv_emit_bitcast(&c->emit, type, bits);
+    if (c->reg_alt_type[r] != type) {
+        c->reg_alt[r] = spv_emit_bitcast(&c->emit, type, bits);
+        c->reg_alt_type[r] = type;
+        if (type == c->f32_type && c->taint_known && !c->tainted[r]) ftz_mark(c, c->reg_alt[r]);
+    }
+    return c->reg_alt[r];
 }
 
 /* How a fragment shader's generic input interpolates (the SPH's imap: 1 constant, 2 perspective, 3 screen
@@ -254,7 +300,249 @@ static u32 pred_read(DirectCtx* c, u32 p, int negative) {
 }
 
 static void pred_write(DirectCtx* c, u32 p, u32 value) {
-    if (p < 7) spv_emit_store(&c->emit, c->pred[p], value);
+    if (p >= 7) return;
+    if (c->guard) value = spv_emit_select(&c->emit, c->bool_type, c->guard, value, pred_read(c, p, 0));
+    spv_emit_store(&c->emit, c->pred[p], value);
+}
+
+/* a condition code flag written, kept as it was where a pure instruction's guard is false */
+static void cc_store(DirectCtx* c, u32 flag, u32 value) {
+    if (c->guard)
+        value = spv_emit_select(&c->emit, c->bool_type, c->guard, value, spv_emit_load(&c->emit, c->bool_type, flag));
+    spv_emit_store(&c->emit, flag, value);
+}
+
+/* Instructions that only compute registers, predicates and flags from registers, constants and immediates: no memory,
+   no texture or attribute, no lanes other than their own, no flow. Run with their guard false they change nothing a
+   select of their writes keeps, so a guarded one needs no branch around it */
+static int pure_op(int op) {
+    switch (op) {
+        case O_BFE_C:
+        case O_BFE_I:
+        case O_BFE_R:
+        case O_BFI_CR:
+        case O_BFI_I:
+        case O_BFI_R:
+        case O_BFI_RC:
+        case O_CS2R:
+        case O_CSET:
+        case O_CSETP:
+        case O_DADD_C:
+        case O_DADD_I:
+        case O_DADD_R:
+        case O_DFMA_CR:
+        case O_DFMA_I:
+        case O_DFMA_R:
+        case O_DFMA_RC:
+        case O_DMNMX_C:
+        case O_DMNMX_I:
+        case O_DMNMX_R:
+        case O_DMUL_C:
+        case O_DMUL_I:
+        case O_DMUL_R:
+        case O_DSET_C:
+        case O_DSET_I:
+        case O_DSETP_C:
+        case O_DSETP_I:
+        case O_DSETP_R:
+        case O_DSET_R:
+        case O_F2F_C:
+        case O_F2F_I:
+        case O_F2F_R:
+        case O_F2I_C:
+        case O_F2I_I:
+        case O_F2I_R:
+        case O_FADD32I:
+        case O_FADD_C:
+        case O_FADD_I:
+        case O_FADD_R:
+        case O_FCHK_C:
+        case O_FCHK_I:
+        case O_FCHK_R:
+        case O_FCMP_CR:
+        case O_FCMP_I:
+        case O_FCMP_R:
+        case O_FCMP_RC:
+        case O_FFMA32I:
+        case O_FFMA_CR:
+        case O_FFMA_I:
+        case O_FFMA_R:
+        case O_FFMA_RC:
+        case O_FLO_C:
+        case O_FLO_I:
+        case O_FLO_R:
+        case O_FMNMX_C:
+        case O_FMNMX_I:
+        case O_FMNMX_R:
+        case O_FMUL32I:
+        case O_FMUL_C:
+        case O_FMUL_I:
+        case O_FMUL_R:
+        case O_FSET_C:
+        case O_FSET_I:
+        case O_FSETP_C:
+        case O_FSETP_I:
+        case O_FSETP_R:
+        case O_FSET_R:
+        case O_HADD2_32I:
+        case O_HADD2_C:
+        case O_HADD2_I:
+        case O_HADD2_R:
+        case O_HFMA2_32I:
+        case O_HFMA2_CR:
+        case O_HFMA2_I:
+        case O_HFMA2_R:
+        case O_HFMA2_RC:
+        case O_HMUL2_32I:
+        case O_HMUL2_C:
+        case O_HMUL2_I:
+        case O_HMUL2_R:
+        case O_HSET2_C:
+        case O_HSET2_I:
+        case O_HSET2_R:
+        case O_HSETP2_C:
+        case O_HSETP2_I:
+        case O_HSETP2_R:
+        case O_I2F_C:
+        case O_I2F_I:
+        case O_I2F_R:
+        case O_I2I_C:
+        case O_I2I_I:
+        case O_I2I_R:
+        case O_IADD32I:
+        case O_IADD3_C:
+        case O_IADD3_I:
+        case O_IADD3_R:
+        case O_IADD_C:
+        case O_IADD_I:
+        case O_IADD_R:
+        case O_ICMP_CR:
+        case O_ICMP_I:
+        case O_ICMP_R:
+        case O_ICMP_RC:
+        case O_IMAD32I:
+        case O_IMAD_CR:
+        case O_IMAD_I:
+        case O_IMAD_R:
+        case O_IMAD_RC:
+        case O_IMNMX_C:
+        case O_IMNMX_I:
+        case O_IMNMX_R:
+        case O_IMUL32I:
+        case O_IMUL_C:
+        case O_IMUL_I:
+        case O_IMUL_R:
+        case O_ISCADD32I:
+        case O_ISCADD_C:
+        case O_ISCADD_I:
+        case O_ISCADD_R:
+        case O_ISET_C:
+        case O_ISET_I:
+        case O_ISETP_C:
+        case O_ISETP_I:
+        case O_ISETP_R:
+        case O_ISET_R:
+        case O_LEA_HC:
+        case O_LEA_HR:
+        case O_LEA_LC:
+        case O_LEA_LI:
+        case O_LEA_LR:
+        case O_LOP32I:
+        case O_LOP3_C:
+        case O_LOP3_I:
+        case O_LOP3_R:
+        case O_LOP_C:
+        case O_LOP_I:
+        case O_LOP_R:
+        case O_MOV32I:
+        case O_MOV_C:
+        case O_MOV_I:
+        case O_MOV_R:
+        case O_MUFU:
+        case O_P2R_C:
+        case O_P2R_I:
+        case O_P2R_R:
+        case O_POPC_C:
+        case O_POPC_I:
+        case O_POPC_R:
+        case O_PRMT_CR:
+        case O_PRMT_I:
+        case O_PRMT_R:
+        case O_PRMT_RC:
+        case O_PSET:
+        case O_PSETP:
+        case O_RRO_C:
+        case O_RRO_I:
+        case O_RRO_R:
+        case O_SEL_C:
+        case O_SEL_I:
+        case O_SEL_R:
+        case O_SHF_LI:
+        case O_SHF_LR:
+        case O_SHF_RI:
+        case O_SHF_RR:
+        case O_SHL_C:
+        case O_SHL_I:
+        case O_SHL_R:
+        case O_SHR_C:
+        case O_SHR_I:
+        case O_SHR_R:
+        case O_VABSDIFF:
+        case O_VADD:
+        case O_VMAD:
+        case O_VMNMX:
+        case O_VSET:
+        case O_VSETP:
+        case O_VSHL:
+        case O_VSHR:
+        case O_XMAD_CR:
+        case O_XMAD_I:
+        case O_XMAD_R:
+        case O_XMAD_RC: return 1;
+        default: return 0;
+    }
+}
+
+/* An FTZ float instruction whose result is flushed as it is written: no scale after the flush (FMUL), no FMZ
+   select of an operand. Its destination is d alone */
+static int ftz_writer(u64 w) {
+    const Op* op = decode(w);
+    int id = op ? op->id : -1;
+    if (id == O_FADD_R || id == O_FADD_C || id == O_FADD_I) return (int)B(w, 44, 1);
+    if (id == O_FADD32I) return (int)B(w, 55, 1);
+    if (id == O_FMUL_R || id == O_FMUL_C || id == O_FMUL_I) return (B(w, 44, 2) & 1) && !B(w, 41, 3);
+    if (id == O_FMUL32I) return (int)(B(w, 53, 2) & 1);
+    if (id == O_FFMA_R || id == O_FFMA_RC || id == O_FFMA_CR || id == O_FFMA_I || id == O_FFMA32I)
+        return (int)(B(w, 53, 2) & 1);
+    return 0;
+}
+/* whether w may write register r: its destinations taken wide, d to d+3 and the second field texture instructions
+   write (bits 28 to 35) to it plus 3 */
+static int may_write(u64 w, u32 r) {
+    u32 d = B(w, 0, 8), e = B(w, 28, 8);
+    return (d < 255 && r >= d && r - d < 4) || (e < 255 && r >= e && r - e < 4);
+}
+/* whether register r holds a flushed value when instruction i reads it: the last instruction that may write it in the
+   straight-line code before i (no way in between) is an unpredicated FTZ float instruction, or, past where control
+   may come in, nothing but FTZ float instructions writes it anywhere (tainted) */
+static int reg_flushed_at(const DirectCtx* c, const u64* insn, const u8* block_start, u32 i, u32 r) {
+    if (r >= 255) return 1; /* RZ: zero */
+    if (!c->taint_known) return 0;
+    if (!block_start || !block_start[i])
+        for (u32 j = i; j-- > 11;) {
+            if (!IDX_OK(j)) continue;
+            if (ftz_writer(insn[j])) { /* writes its d alone, not the registers may_write takes it to */
+                if (B(insn[j], 0, 8) == r) return (B(insn[j], 16, 3) == 7 && !B(insn[j], 19, 1)) || !c->tainted[r];
+            } else if (may_write(insn[j], r))
+                return 0;
+            if (block_start && block_start[j]) break;
+        }
+    return !c->tainted[r];
+}
+/* value, a read of register r at instruction i, noted flushed when it is (reg_flushed_at) */
+static u32 ftz_read(DirectCtx* c, const u64* insn, const u8* block_start, u32 i, u32 r, u32 value) {
+    if (reg_flushed_at(c, insn, block_start, i, r)) ftz_mark(c, value);
+    return value;
 }
 
 /* A pixel's place in its 2x2 quad, x + 2y as Maxwell and Vulkan lay quads out, from its position. Pixel stages
@@ -388,10 +676,10 @@ static u32 integer_add(DirectCtx* c, u32 left, u32 right, u32 avg, int extended,
                 spv_emit_bool_binary(&c->emit, c->bool_type, 0, zero, spv_emit_load(&c->emit, c->bool_type, c->cc_z));
         u32 sign = spv_emit_i_not_equal(&c->emit, c->bool_type,
                                         spv_emit_bitwise_and_u32(&c->emit, c->u32_type, sum, top), c->zero);
-        spv_emit_store(&c->emit, c->cc_c, carry);
-        spv_emit_store(&c->emit, c->cc_o, overflow);
-        spv_emit_store(&c->emit, c->cc_z, zero);
-        spv_emit_store(&c->emit, c->cc_s, sign);
+        cc_store(c, c->cc_c, carry);
+        cc_store(c, c->cc_o, overflow);
+        cc_store(c, c->cc_z, zero);
+        cc_store(c, c->cc_s, sign);
     }
     return sum;
 }
@@ -401,10 +689,10 @@ static void flags_logic(DirectCtx* c, u32 value) {
                                     spv_emit_bitwise_and_u32(&c->emit, c->u32_type, value,
                                                              spv_emit_constant_u32(&c->emit, c->u32_type, 0x80000000u)),
                                     c->zero);
-    spv_emit_store(&c->emit, c->cc_c, c->false_value);
-    spv_emit_store(&c->emit, c->cc_o, c->false_value);
-    spv_emit_store(&c->emit, c->cc_z, spv_emit_i_equal(&c->emit, c->bool_type, value, c->zero));
-    spv_emit_store(&c->emit, c->cc_s, sign);
+    cc_store(c, c->cc_c, c->false_value);
+    cc_store(c, c->cc_o, c->false_value);
+    cc_store(c, c->cc_z, spv_emit_i_equal(&c->emit, c->bool_type, value, c->zero));
+    cc_store(c, c->cc_s, sign);
 }
 
 /* LOP, LOP32I and LOP3 flags: X retains zero only when the previous word was also zero, as IADD.X chains across
@@ -417,8 +705,8 @@ static void flags_logic_extended(DirectCtx* c, u32 value, int extended) {
                                     spv_emit_bitwise_and_u32(&c->emit, c->u32_type, value,
                                                              spv_emit_constant_u32(&c->emit, c->u32_type, 0x80000000u)),
                                     c->zero);
-    spv_emit_store(&c->emit, c->cc_z, zero);
-    spv_emit_store(&c->emit, c->cc_s, sign);
+    cc_store(c, c->cc_z, zero);
+    cc_store(c, c->cc_s, sign);
 }
 
 static u32 bool_combine(DirectCtx* c, u32 op, u32 left, u32 right) {
@@ -547,24 +835,45 @@ static u32 integer_compare(DirectCtx* c, u32 i32_type, u64 w, u32 left, u32 righ
     return spv_emit_bool_not(&c->emit, c->bool_type, cmp == 3 ? greater : less);
 }
 
+/* whether value is one float_ftz made, or one known to have no subnormal */
+static int ftz_has(const DirectCtx* c, u32 value) {
+    return (size_t)value / 8 < c->ftz_bytes && (c->ftz[value / 8] >> (value % 8) & 1);
+}
+static void ftz_mark(DirectCtx* c, u32 value) {
+    if ((size_t)value / 8 >= c->ftz_bytes) {
+        size_t bytes = ((size_t)value / 8 + 1) * 2;
+        u8* grown = (u8*)realloc(c->ftz, bytes);
+        if (!grown) return; /* not noted: flushed again where it is used */
+        memset(grown + c->ftz_bytes, 0, bytes - c->ftz_bytes);
+        c->ftz = grown;
+        c->ftz_bytes = bytes;
+    }
+    c->ftz[value / 8] |= (u8)(1u << (value % 8));
+}
+
+/* the absolute value and negation of a value with no subnormal have none either */
 static u32 float_mod(DirectCtx* c, u32 value, int absolute, int negative) {
+    int flushed = ftz_has(c, value);
     if (absolute) value = spv_emit_glsl_unary(&c->emit, c->f32_type, c->glsl, SPV_GLSL_FABS, value);
     if (negative) value = spv_emit_fnegate(&c->emit, c->f32_type, value);
+    if (flushed && (absolute || negative)) ftz_mark(c, value);
     return value;
 }
 
-/* An FTZ arithmetic instruction consumes and produces signed zero instead of a subnormal. Do it with integer bits
-   when the Vulkan device can't request DenormFlushToZero, or when this shader mixes FTZ and non-FTZ instructions. */
+/* An FTZ arithmetic instruction consumes and produces signed zero instead of a subnormal. Done here per operand and
+   result when the Vulkan device can't request DenormFlushToZero, or when this shader mixes FTZ and non-FTZ
+   instructions: with a float test where the module keeps signed zeros, else on the bits (spv_emit_flush_subnormal) */
 static u32 float_ftz(DirectCtx* c, u32 value) {
+    u32 type, constant;
     if (!g_shader_soft_ftz) return value;
-    u32 bits = spv_emit_bitcast(&c->emit, c->u32_type, value);
-    u32 exponent = spv_emit_bitwise_and_u32(&c->emit, c->u32_type, bits,
-                                            spv_emit_constant_u32(&c->emit, c->u32_type, 0x7f800000u));
-    u32 sign = spv_emit_bitwise_and_u32(&c->emit, c->u32_type, bits,
-                                        spv_emit_constant_u32(&c->emit, c->u32_type, 0x80000000u));
-    u32 flushed =
-        spv_emit_select(&c->emit, c->u32_type, spv_emit_i_equal(&c->emit, c->bool_type, exponent, c->zero), sign, bits);
-    return spv_emit_bitcast(&c->emit, c->f32_type, flushed);
+    /* a value flushed once has no subnormal left, wherever it is used; a constant is flushed here */
+    if (ftz_has(c, value)) return value;
+    if (spv_emit_constant_bits(&c->emit, value, &type, &constant) && type == c->f32_type)
+        return spv_emit_constant_u32(&c->emit, c->f32_type, constant & 0x7f800000u ? constant : constant & 0x80000000u);
+    u32 result =
+        spv_emit_flush_subnormal(&c->emit, c->f32_type, c->u32_type, c->bool_type, c->glsl, value, c->ftz_float);
+    ftz_mark(c, result);
+    return result;
 }
 
 static u32 double_read(DirectCtx* c, u32 vec2_u32, u32 index) {
@@ -3202,6 +3511,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
         return NULL;
     }
     c->zero_cbuf = si->zero_cbuf;
+    c->ftz_float = can_preserve;
     spv_emit_init(&c->emit, (size_t)n * 20 + 128);
     spv_emit_shader_capability(&c->emit);
     if (stage == ST_TCS || stage == ST_TES) spv_emit_capability(&c->emit, 3); /* Tessellation */
@@ -3219,7 +3529,8 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
     if (needs_fine_derivatives) spv_emit_capability(&c->emit, 51); /* DerivativeControl */
     if (needs_gather_extended) spv_emit_image_gather_extended_capability(&c->emit);
     if (needs_image_query) spv_emit_image_query_capability(&c->emit);
-    if (needs_glsl) c->glsl = spv_emit_glsl450_import(&c->emit);
+    /* float_ftz's test takes GLSL's FAbs */
+    if (needs_glsl || (fp32_flush && (!can_flush || fp32_preserve))) c->glsl = spv_emit_glsl450_import(&c->emit);
     u32 fn = spv_emit_id(&c->emit), label = spv_emit_id(&c->emit);
     u32 void_type = spv_emit_type_void(&c->emit);
     c->u32_type = spv_emit_type_u32(&c->emit);
@@ -3612,6 +3923,18 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
     }
     for (u32 r = 0; r < 255; r++)
         if (used[r]) c->reg[r] = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
+    /* On the per-instruction FTZ path, the registers only FTZ float instructions write hold flushed values (from zero,
+       their first value): their reads need no flush. Anything else that may write a register taints it, its
+       destinations taken wide (d to d+3, and the second field texture instructions write, bits 28 to 35) */
+    if (!can_flush || fp32_preserve) {
+        for (u32 i = 11; i < n; i++) {
+            if (!IDX_OK(i)) continue;
+            if (ftz_writer(insn[i])) continue;
+            for (u32 r = 0; r < 255; r++)
+                if (may_write(insn[i], r)) c->tainted[r] = 1;
+        }
+        c->taint_known = 1;
+    }
     for (k_indexed = 0; k_indexed < texture_count; k_indexed++)
         if (textures[k_indexed].flags & SNX_TEX_INDEXED)
             c->tex_index[k_indexed] = spv_emit_function_variable_init(&c->emit, reg_ptr, c->zero);
@@ -3854,17 +4177,22 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
         int op = decode(w)->id;
         u32 d = B(w, 0, 8), a = B(w, 8, 8), b = B(w, 20, 8);
         u32 guard_merge = 0;
+        c->guard = 0; /* the instruction before may have ended its translation early */
         int skip_helper = stage == ST_FS && helper_side_effect(op);
         if (op != O_SSY && op != O_PBK && op != O_PCNT && op != O_PEXIT && op != O_CAL &&
             (B(w, 16, 3) != 7 || B(w, 19, 1) || (flow_has_cc(op) && B(w, 0, 5) != 15) || skip_helper)) {
-            u32 execute = spv_emit_id(&c->emit);
-            guard_merge = spv_emit_id(&c->emit);
             u32 condition = pred_read(c, B(w, 16, 3), B(w, 19, 1));
             if (flow_has_cc(op) && B(w, 0, 5) != 15) condition = cc_and(c, condition, cc_test(c, B(w, 0, 5)));
             if (skip_helper) condition = cc_and(c, condition, cc_not(c, lane_dead(c)));
-            spv_emit_selection_merge(&c->emit, guard_merge);
-            spv_emit_branch_conditional(&c->emit, condition, execute, guard_merge);
-            spv_emit_label(&c->emit, execute);
+            if (pure_op(op) && !skip_helper && !(flow_has_cc(op) && B(w, 0, 5) != 15))
+                c->guard = condition;
+            else {
+                u32 execute = spv_emit_id(&c->emit);
+                guard_merge = spv_emit_id(&c->emit);
+                spv_emit_selection_merge(&c->emit, guard_merge);
+                spv_emit_branch_conditional(&c->emit, condition, execute, guard_merge);
+                spv_emit_label(&c->emit, execute);
+            }
         }
         if (op == O_CAL || op == O_PRET) {
             /* CAL pushes the instruction after it and jumps. PRET only pushes its target, where a later RET returns */
@@ -3924,8 +4252,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             spv_emit_store(&c->emit, pc, destination);
         } else if (op == O_BRX) {
             u32 offset = spv_emit_constant_u32(&c->emit, i32_type, (u32)((i32)(B(w, 20, 24) << 8) >> 8));
-            u32 signed_index =
-                spv_emit_iadd_u32(&c->emit, i32_type, spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a)), offset);
+            u32 signed_index = spv_emit_iadd_u32(&c->emit, i32_type, reg_read_as(c, a, i32_type), offset);
             u32 words =
                 spv_emit_sdiv_i32(&c->emit, i32_type, signed_index, spv_emit_constant_u32(&c->emit, i32_type, 8));
             u32 target = spv_emit_iadd_u32(&c->emit, c->u32_type, spv_emit_bitcast(&c->emit, c->u32_type, words),
@@ -4084,23 +4411,19 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     pointer = spv_emit_interface_scalar_pointer(
                         &c->emit, 3, c->f32_type, location < 0x10 ? tess_outer : tess_inner, 0,
                         spv_emit_constant_u32(&c->emit, c->u32_type, (location & 0xf) / 4));
-                if (pointer)
-                    spv_emit_store(&c->emit, pointer, spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, d + k)));
+                if (pointer) spv_emit_store(&c->emit, pointer, reg_read_as(c, d + k, c->f32_type));
             }
         } else if (op == O_AST) {
             u32 addr = B(w, 20, 10), width = B(w, 47, 2) + 1;
             for (u32 k = 0; k < width; k++) {
                 u32 location = addr + k * 4;
                 if (location == 0x6c) {
-                    if (point_size)
-                        spv_emit_store(&c->emit, point_size,
-                                       spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, d + k)));
+                    if (point_size) spv_emit_store(&c->emit, point_size, reg_read_as(c, d + k, c->f32_type));
                     continue;
                 }
                 if (location == 0x64) {
                     if (layer_output) /* none: the device can't take this stage's layer */
-                        spv_emit_store(&c->emit, layer_output,
-                                       spv_emit_bitcast(&c->emit, i32_type, reg_read(c, d + k)));
+                        spv_emit_store(&c->emit, layer_output, reg_read_as(c, d + k, i32_type));
                     continue;
                 }
                 if (location >= 0x2c0) {
@@ -4108,13 +4431,13 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     if (clip_used & (1u << index)) {
                         u32 ptr = spv_emit_output_element_pointer(&c->emit, c->f32_type, clip_output,
                                                                   spv_emit_constant_u32(&c->emit, c->u32_type, index));
-                        spv_emit_store(&c->emit, ptr, spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, d + k)));
+                        spv_emit_store(&c->emit, ptr, reg_read_as(c, d + k, c->f32_type));
                     }
                     continue;
                 }
                 u32 variable = location < 0x80 ? position : output_attrs[(location - 0x80) >> 4];
                 u32 vector = spv_emit_load(&c->emit, vec4, variable);
-                u32 value = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, d + k));
+                u32 value = reg_read_as(c, d + k, c->f32_type);
                 vector = spv_emit_vec4_insert(&c->emit, vec4, vector, value, (location >> 2) & 3);
                 spv_emit_store(&c->emit, variable, vector);
             }
@@ -4391,9 +4714,9 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     spv_emit_bitwise_and_u32(&c->emit, c->u32_type, sum2,
                                              spv_emit_constant_u32(&c->emit, c->u32_type, 0x80000000)),
                     c->zero);
-                spv_emit_store(&c->emit, c->cc_c, carry);
-                spv_emit_store(&c->emit, c->cc_z, zero);
-                spv_emit_store(&c->emit, c->cc_s, sign);
+                cc_store(c, c->cc_c, carry);
+                cc_store(c, c->cc_z, zero);
+                cc_store(c, c->cc_s, sign);
             }
             reg_write(c, d, sum2);
         } else if (op == O_IADD_R || op == O_IADD_C || op == O_IADD_I) {
@@ -5139,7 +5462,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             u32 test = integer_compare(c, i32_type, w & ~(1ull << 43), comparison, c->zero);
             reg_write(c, d, spv_emit_select(&c->emit, c->u32_type, test, reg_read(c, a), alternative));
         } else if (op == O_FCMP_R || op == O_FCMP_RC || op == O_FCMP_CR || op == O_FCMP_I) {
-            u32 third = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, B(w, 39, 8)));
+            u32 third = reg_read_as(c, B(w, 39, 8), c->f32_type);
             u32 comparison = op == O_FCMP_RC ? cbuf_read(c, w) : third;
             u32 alternative = op == O_FCMP_RC   ? reg_read(c, B(w, 39, 8))
                               : op == O_FCMP_CR ? cbuf_word(c, w)
@@ -5300,7 +5623,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     result = spv_emit_select(
                         &c->emit, i32_type, spv_emit_s_greater(&c->emit, c->bool_type, bottom, result), bottom, result);
                 }
-                reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, result));
+                reg_write_as(c, d, result, i32_type);
             }
         } else if (op == O_I2I_R || op == O_I2I_C || op == O_I2I_I) {
             u32 value = integer_right(c, w, op - O_I2I_R);
@@ -5437,7 +5760,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     spv_emit_vec2_construct(&c->emit, vec2, result, spv_emit_constant_f32(&c->emit, c->f32_type, 0.0f));
                 reg_write(c, d, spv_emit_glsl_unary(&c->emit, c->u32_type, c->glsl, SPV_GLSL_PACK_HALF2X16, pair));
             } else
-                reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, result));
+                reg_write_as(c, d, result, c->f32_type);
         } else if (op == O_ISCADD_R || op == O_ISCADD_C || op == O_ISCADD_I || op == O_ISCADD32I) {
             /* ISCADD32I: a 32-bit immediate, the shift in bits 53-57 and CC in bit 52, and no negation */
             int immediate32 = op == O_ISCADD32I;
@@ -5625,11 +5948,12 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             reg_write(c, d, value);
         } else if (op == O_FADD_R || op == O_FADD_C || op == O_FADD_I || op == O_FADD32I || op == O_FMUL_R ||
                    op == O_FMUL_C || op == O_FMUL_I || op == O_FMUL32I) {
-            u32 left = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
-            u32 right = op == O_FADD_C || op == O_FMUL_C     ? cbuf_read(c, w)
-                        : op == O_FADD_I || op == O_FMUL_I   ? float_imm20(c, w)
-                        : op == O_FADD32I || op == O_FMUL32I ? float_imm32(c, w)
-                                                             : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+            u32 left = ftz_read(c, insn, block_start, i, a, reg_read_as(c, a, c->f32_type));
+            u32 right = op == O_FADD_C || op == O_FMUL_C   ? cbuf_read(c, w)
+                        : op == O_FADD_I || op == O_FMUL_I ? float_imm20(c, w)
+                        : op == O_FADD32I || op == O_FMUL32I
+                            ? float_imm32(c, w)
+                            : ftz_read(c, insn, block_start, i, b, reg_read_as(c, b, c->f32_type));
             if (op == O_FADD_R || op == O_FADD_C || op == O_FADD_I) {
                 left = float_mod(c, left, B(w, 46, 1), B(w, 48, 1));
                 right = float_mod(c, right, B(w, 49, 1), B(w, 45, 1));
@@ -5674,23 +5998,23 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             }
             int sat = op == O_FADD32I ? 0 : op == O_FMUL32I ? B(w, 55, 1) : B(w, 50, 1);
             result = float_saturate(c, result, sat);
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, result));
+            reg_write_as(c, d, result, c->f32_type);
         } else if (op == O_FFMA_R || op == O_FFMA_RC || op == O_FFMA_CR || op == O_FFMA_I || op == O_FFMA32I) {
-            u32 left = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
+            u32 left = ftz_read(c, insn, block_start, i, a, reg_read_as(c, a, c->f32_type));
             u32 right = op == O_FFMA32I   ? float_imm32(c, w)
                         : op == O_FFMA_CR ? cbuf_read(c, w)
-                        : op == O_FFMA_I
-                            ? float_imm20(c, w)
-                            : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, op == O_FFMA_RC ? B(w, 39, 8) : b));
-            u32 addend = op == O_FFMA_RC
-                             ? cbuf_read(c, w)
-                             : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, op == O_FFMA32I ? d : B(w, 39, 8)));
+                        : op == O_FFMA_I  ? float_imm20(c, w)
+                                          : ftz_read(c, insn, block_start, i, op == O_FFMA_RC ? B(w, 39, 8) : b,
+                                                     reg_read_as(c, op == O_FFMA_RC ? B(w, 39, 8) : b, c->f32_type));
+            u32 addend = op == O_FFMA_RC ? cbuf_read(c, w)
+                                         : ftz_read(c, insn, block_start, i, op == O_FFMA32I ? d : B(w, 39, 8),
+                                                    reg_read_as(c, op == O_FFMA32I ? d : B(w, 39, 8), c->f32_type));
             if (op == O_FFMA32I) {
-                if (B(w, 56, 1)) left = spv_emit_fnegate(&c->emit, c->f32_type, left);
-                if (B(w, 57, 1)) addend = spv_emit_fnegate(&c->emit, c->f32_type, addend);
+                left = float_mod(c, left, 0, B(w, 56, 1));
+                addend = float_mod(c, addend, 0, B(w, 57, 1));
             } else {
-                if (B(w, 48, 1)) right = spv_emit_fnegate(&c->emit, c->f32_type, right);
-                if (B(w, 49, 1)) addend = spv_emit_fnegate(&c->emit, c->f32_type, addend);
+                right = float_mod(c, right, 0, B(w, 48, 1));
+                addend = float_mod(c, addend, 0, B(w, 49, 1));
             }
             int soft_ftz = (B(w, 53, 2) & 1) && (!can_flush || fp32_preserve);
             if (soft_ftz) {
@@ -5707,12 +6031,12 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 result = spv_emit_select(&c->emit, c->f32_type, cc_or(c, left_zero, right_zero), addend, result);
             }
             result = float_saturate(c, result, op == O_FFMA32I ? B(w, 55, 1) : B(w, 50, 1));
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, result));
+            reg_write_as(c, d, result, c->f32_type);
         } else if (op == O_FMNMX_R || op == O_FMNMX_C || op == O_FMNMX_I) {
-            u32 left = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
+            u32 left = reg_read_as(c, a, c->f32_type);
             u32 right = op == O_FMNMX_C   ? cbuf_read(c, w)
                         : op == O_FMNMX_I ? float_imm20(c, w)
-                                          : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+                                          : reg_read_as(c, b, c->f32_type);
             left = float_mod(c, left, B(w, 46, 1), B(w, 48, 1));
             right = float_mod(c, right, B(w, 49, 1), B(w, 45, 1));
             u32 is_left_nan = spv_emit_isnan(&c->emit, c->bool_type, left);
@@ -5723,9 +6047,9 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             u32 value = spv_emit_select(&c->emit, c->f32_type, choose_min, minimum, maximum);
             value = spv_emit_select(&c->emit, c->f32_type, is_right_nan, left, value);
             value = spv_emit_select(&c->emit, c->f32_type, is_left_nan, right, value);
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, value));
+            reg_write_as(c, d, value, c->f32_type);
         } else if (op == O_FSETP_R || op == O_FSETP_C || op == O_FSETP_I) {
-            u32 left = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
+            u32 left = reg_read_as(c, a, c->f32_type);
             left = float_mod(c, left, B(w, 7, 1), B(w, 43, 1));
             u32 right;
             if (op == O_FSETP_C)
@@ -5733,7 +6057,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             else if (op == O_FSETP_I)
                 right = spv_emit_constant_u32(&c->emit, c->f32_type, (B(w, 20, 19) << 12) | (B(w, 56, 1) << 31));
             else
-                right = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+                right = reg_read_as(c, b, c->f32_type);
             right = float_mod(c, right, B(w, 44, 1), B(w, 6, 1));
             u32 test = spv_emit_fcompare(&c->emit, c->bool_type, B(w, 48, 4), left, right);
             u32 pc = pred_read(c, B(w, 39, 3), B(w, 42, 1));
@@ -5801,10 +6125,10 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 pred_write(c, B(w, 0, 3), bool_combine(c, B(w, 45, 2), inverse, predicate));
             }
         } else if (op == O_FSET_R || op == O_FSET_C || op == O_FSET_I) {
-            u32 left = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
+            u32 left = reg_read_as(c, a, c->f32_type);
             u32 right = op == O_FSET_C   ? cbuf_read(c, w)
                         : op == O_FSET_I ? float_imm20(c, w)
-                                         : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+                                         : reg_read_as(c, b, c->f32_type);
             left = float_mod(c, left, B(w, 54, 1), B(w, 43, 1));
             right = float_mod(c, right, B(w, 44, 1), B(w, 53, 1));
             u32 test = spv_emit_fcompare(&c->emit, c->bool_type, B(w, 48, 4), left, right);
@@ -5877,12 +6201,12 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 spv_emit_no_contraction(&c->emit, value);
             }
             if (B(w, 54, 2) == 1) {
-                u32 rhs = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+                u32 rhs = reg_read_as(c, b, c->f32_type);
                 value = spv_emit_fmul(&c->emit, c->f32_type, value, rhs);
                 spv_emit_no_contraction(&c->emit, value);
             }
             value = float_saturate(c, value, B(w, 51, 1));
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, value));
+            reg_write_as(c, d, value, c->f32_type);
         } else if (op == O_MUFU && (B(w, 20, 4) == 6 || B(w, 20, 4) == 7)) {
             /* RCP64H and RSQ64H: Ra is a double's high word (the low one 0), the result the high word of its
                reciprocal or reciprocal square root, as Mesa's nouveau uses them */
@@ -5898,7 +6222,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             u32 source = op == O_MUFU ? a : b;
             u32 value = op == O_RRO_C   ? cbuf_read(c, w)
                         : op == O_RRO_I ? float_imm20(c, w)
-                                        : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, source));
+                                        : reg_read_as(c, source, c->f32_type);
             u32 absolute = op == O_MUFU ? B(w, 46, 1) : B(w, 49, 1);
             u32 negative = op == O_MUFU ? B(w, 48, 1) : B(w, 45, 1);
             if (absolute) value = spv_emit_glsl_unary(&c->emit, c->f32_type, c->glsl, SPV_GLSL_FABS, value);
@@ -5926,11 +6250,11 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     value = spv_emit_glsl_ternary(&c->emit, c->f32_type, c->glsl, SPV_GLSL_FCLAMP, value, fzero, fone);
                 }
             }
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, value));
+            reg_write_as(c, d, value, c->f32_type);
         } else if (op == O_FSWZADD) {
             u32 quad = B(w, 28, 8);
-            u32 lhs = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a));
-            u32 rhs = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b));
+            u32 lhs = reg_read_as(c, a, c->f32_type);
+            u32 rhs = reg_read_as(c, b, c->f32_type);
             u32 result;
             if (stage == ST_FS && fswzadd_derivative(quad)) {
                 result = spv_emit_derivative(&c->emit, c->f32_type, rhs, quad == 0xa5 || quad == 0x5a);
@@ -5966,7 +6290,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 result = spv_emit_fadd(&c->emit, c->f32_type, spv_emit_fmul(&c->emit, c->f32_type, lhs, fa),
                                        spv_emit_fmul(&c->emit, c->f32_type, rhs, fb));
             }
-            reg_write(c, d, spv_emit_bitcast(&c->emit, c->u32_type, result));
+            reg_write_as(c, d, result, c->f32_type);
         } else if (half_arithmetic(op)) {
             /* Each form's operands and fields, as Eden's half_floating_point_*.cpp decode them. A constant buffer
                operand is one F32 for both halves (swizzle 1). The 32I forms write both halves (no merge), take A's
@@ -6139,9 +6463,8 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                      !direct_bindless_matches(&textures[slot], bank, handle_count, bank2, off2, indexed, ldc))))
                 slot++;
             if (textures[slot].flags & SNX_TEX_INDEXED) direct_swap_element(c, slot);
-            u32 x = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a + array));
-            u32 y = type == 0 ? spv_emit_constant_u32(&c->emit, i32_type, 0)
-                              : spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a + array + 1));
+            u32 x = reg_read_as(c, a + array, i32_type);
+            u32 y = type == 0 ? spv_emit_constant_u32(&c->emit, i32_type, 0) : reg_read_as(c, a + array + 1, i32_type);
             /* Rb's operands, in order: TLD.B's handle, the level (bit 55), the offsets (bit 35) and the sample (bit 50) */
             u32 meta = b + (op == O_TLD_B), level = B(w, 55, 1) ? meta++ : 255, packed_reg = B(w, 35, 1) ? meta++ : 255;
             u32 z =
@@ -6150,9 +6473,9 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     ? spv_emit_bitcast(&c->emit, i32_type,
                                        spv_emit_bitwise_and_u32(&c->emit, c->u32_type, reg_read(c, a),
                                                                 spv_emit_constant_u32(&c->emit, c->u32_type, 0xffff)))
-                    : spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a + 2));
+                    : reg_read_as(c, a + 2, i32_type);
             if (packed_reg < 255) { /* 4-bit signed offsets: x, then y but for 1D, then z for 3D */
-                u32 packed = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, packed_reg));
+                u32 packed = reg_read_as(c, packed_reg, i32_type);
                 u32 four = spv_emit_constant_u32(&c->emit, c->u32_type, 4);
                 x = spv_emit_iadd_u32(&c->emit, i32_type, x,
                                       spv_emit_bitfield_sextract(&c->emit, i32_type, packed, c->zero, four));
@@ -6174,9 +6497,9 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             u32 sample =
                 multisample
                     ? spv_emit_image_fetch_sample(&c->emit, texture_vec4[slot], c->sampled_type[slot], c->sampler[slot],
-                                                  coord, spv_emit_bitcast(&c->emit, i32_type, reg_read(c, meta)))
+                                                  coord, reg_read_as(c, meta, i32_type))
                     : spv_emit_image_fetch(&c->emit, texture_vec4[slot], c->sampled_type[slot], c->sampler[slot], coord,
-                                           level < 255 ? spv_emit_bitcast(&c->emit, i32_type, reg_read(c, level))
+                                           level < 255 ? reg_read_as(c, level, i32_type)
                                                        : spv_emit_constant_u32(&c->emit, i32_type, 0));
             u32 mask = B(w, 31, 4), target = d;
             for (u32 k = 0; k < 4; k++)
@@ -6189,17 +6512,14 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             u32 bank = 0, off = B(w, 36, 13);
             int bindless = op == O_SUATOM ? (int)B(w, 54, 1) : !B(w, 51, 1);
             if (bindless) direct_track_image_handle(insn, n, i, B(w, 39, 8), &bank, &off, 0);
-            u32 x = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a));
-            u32 coord = buffer ? x
-                               : spv_emit_vec2_construct(&c->emit, vec2_i32, x,
-                                                         spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a + 1)));
+            u32 x = reg_read_as(c, a, i32_type);
+            u32 coord = buffer ? x : spv_emit_vec2_construct(&c->emit, vec2_i32, x, reg_read_as(c, a + 1, i32_type));
             /* ARRAY_2D uses x, y, and the low 16 bits of the third coordinate register.
                Reference: Citron/yuzu surface_load_store.cpp MakeCoords. */
             if (B(w, 33, 3) == 4) {
                 u32 layer = spv_emit_bitwise_and_u32(&c->emit, c->u32_type, reg_read(c, a + 2),
                                                      spv_emit_constant_u32(&c->emit, c->u32_type, 0xffff));
-                coord = spv_emit_vec3_construct(&c->emit, vec3_i32, x,
-                                                spv_emit_bitcast(&c->emit, i32_type, reg_read(c, a + 1)),
+                coord = spv_emit_vec3_construct(&c->emit, vec3_i32, x, reg_read_as(c, a + 1, i32_type),
                                                 spv_emit_bitcast(&c->emit, i32_type, layer));
             }
             u32 mask = op == O_SULD && B(w, 52, 1) ? 1u : B(w, 20, 4), source = d;
@@ -6233,8 +6553,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                         components[q] = kind == 2 ? spv_emit_constant_u32(&c->emit, c->u32_type, q == 3 ? 1 : 0)
                                                   : spv_emit_constant_f32(&c->emit, c->f32_type, q == 3 ? 1.0f : 0.0f);
                         if (mask & (1u << q)) {
-                            components[q] = kind == 2 ? reg_read(c, source)
-                                                      : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, source));
+                            components[q] = kind == 2 ? reg_read(c, source) : reg_read_as(c, source, c->f32_type);
                             if (source < 255) source++;
                         }
                     }
@@ -6268,7 +6587,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     textures[slot].shadow || textures[slot].bindless || textures[slot].flags != (multisample ? 2 : 0)))
                 slot++;
             /* the 2D array form takes x and y from Rb and Rb + 1, the layer from Ra's low 16 bits */
-            x = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, array ? b : a));
+            x = reg_read_as(c, array ? b : a, i32_type);
             y = type == 0 ? spv_emit_constant_u32(&c->emit, i32_type, 0)
                           : spv_emit_bitcast(&c->emit, i32_type,
                                              reg_read(c, array ? b + 1
@@ -6277,7 +6596,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                                                              ? a + 1
                                                              : b));
             if (encoding == 4 || encoding == 12) {
-                u32 packed = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, b + (encoding == 12)));
+                u32 packed = reg_read_as(c, b + (encoding == 12), i32_type);
                 u32 four = spv_emit_constant_u32(&c->emit, c->u32_type, 4);
                 u32 ox = spv_emit_bitfield_sextract(&c->emit, i32_type, packed, c->zero, four);
                 u32 oy = spv_emit_bitfield_sextract(&c->emit, i32_type, packed, four, four);
@@ -6288,8 +6607,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 x = scaled_fetch_coord(c, x, slot, 0, i32_type);
                 y = scaled_fetch_coord(c, y, slot, 1, i32_type);
             }
-            u32 coord = type == 2 ? spv_emit_vec3_construct(&c->emit, vec3_i32, x, y,
-                                                            spv_emit_bitcast(&c->emit, i32_type, reg_read(c, b)))
+            u32 coord = type == 2 ? spv_emit_vec3_construct(&c->emit, vec3_i32, x, y, reg_read_as(c, b, i32_type))
                         : array   ? spv_emit_vec3_construct(
                                         &c->emit, vec3_i32, x, y,
                                         spv_emit_bitcast(&c->emit, i32_type,
@@ -6329,18 +6647,17 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                    (textures[slot].cbuf_off != off || textures[slot].shadow != shadow || textures[slot].type != type ||
                     textures[slot].array != array || textures[slot].bindless || textures[slot].flags))
                 slot++;
-            u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, array ? a + 1 : a));
+            u32 x = reg_read_as(c, array ? a + 1 : a, c->f32_type);
             u32 y = encoding == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
-                                  : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, texs_y(encoding, a, b)));
+                                  : reg_read_as(c, texs_y(encoding, a, b), c->f32_type);
             u32 uv = array       ? spv_emit_vec3_construct(&c->emit, vec3, x, y, array_layer(c, a))
-                     : type >= 2 ? spv_emit_vec3_construct(&c->emit, vec3, x, y,
-                                                           spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b)))
+                     : type >= 2 ? spv_emit_vec3_construct(&c->emit, vec3, x, y, reg_read_as(c, b, c->f32_type))
                                  : spv_emit_vec2_construct(&c->emit, vec2, x, y);
-            u32 dref = shadow ? spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, texs_dref(encoding, b))) : 0;
+            u32 dref = shadow ? reg_read_as(c, texs_dref(encoding, b), c->f32_type) : 0;
             u32 sample;
             int explicit_lod = texs_explicit(encoding) || stage != ST_FS;
             u32 level = texs_explicit(encoding) ? texs_level(encoding, b) : 255;
-            u32 lod = level < 255 ? spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, level)) : zero_f;
+            u32 lod = level < 255 ? reg_read_as(c, level, c->f32_type) : zero_f;
             sample = sample_dref(c, si, slot, texture_vec4[slot], uv, dref, explicit_lod, lod);
             texs_store(c, w, sample, texture_scalar[slot], shadow, i32_type, vec2, zero_f);
         } else if (op == O_TEX || op == O_TEX_B) {
@@ -6364,23 +6681,18 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                                                                                   bank2, off2, indexed, ldc))))
                 slot++;
             if (textures[slot].flags & SNX_TEX_INDEXED) direct_swap_element(c, slot);
-            u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array));
+            u32 x = reg_read_as(c, a + array, c->f32_type);
             u32 y = type == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
-                              : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 1));
+                              : reg_read_as(c, a + array + 1, c->f32_type);
             u32 coords =
-                type == 3 && array ? spv_emit_vec4_construct(
-                                         &c->emit, vec4,
-                                         (u32[4]){x, y, spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + 3)),
-                                                  array_layer(c, a)})
-                : array            ? spv_emit_vec3_construct(&c->emit, vec3, x, y, array_layer(c, a))
-                : type >= 2 ? spv_emit_vec3_construct(&c->emit, vec3, x, y,
-                                                      spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + 2)))
+                type == 3 && array
+                    ? spv_emit_vec4_construct(&c->emit, vec4,
+                                              (u32[4]){x, y, reg_read_as(c, a + 3, c->f32_type), array_layer(c, a)})
+                : array     ? spv_emit_vec3_construct(&c->emit, vec3, x, y, array_layer(c, a))
+                : type >= 2 ? spv_emit_vec3_construct(&c->emit, vec3, x, y, reg_read_as(c, a + 2, c->f32_type))
                             : spv_emit_vec2_construct(&c->emit, vec2, x, y);
-            u32 level = mode == 1   ? zero_f
-                        : has_level ? spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, source))
-                                    : 0;
-            u32 dref =
-                shadow ? spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, offset_source + offset_enabled)) : 0;
+            u32 level = mode == 1 ? zero_f : has_level ? reg_read_as(c, source, c->f32_type) : 0;
+            u32 dref = shadow ? reg_read_as(c, offset_source + offset_enabled, c->f32_type) : 0;
             u32 offset = 0;
             int dynamic_offset = 0;
             if (offset_enabled) {
@@ -6475,9 +6787,9 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             /* a 1D texture is bound as a 2D one of height 1: y 0.5, and no change along it */
             u32 dims = type == 0 ? 2 : count;
             for (k = 0; k < count; k++) {
-                values[k] = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, coord + k));
-                dx[k] = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b + 2 * k));
-                dy[k] = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b + 2 * k + 1));
+                values[k] = reg_read_as(c, coord + k, c->f32_type);
+                dx[k] = reg_read_as(c, b + 2 * k, c->f32_type);
+                dy[k] = reg_read_as(c, b + 2 * k + 1, c->f32_type);
             }
             if (type == 0) {
                 values[1] = spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f);
@@ -6499,7 +6811,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                 } else {
                     /* Vulkan takes a non-constant offset on gathers only. TXD moves coordinates by the offset over
                        the base level's size as an approximation. */
-                    u32 bits = spv_emit_bitcast(&c->emit, i32_type, reg_read(c, packed_reg)), o[3];
+                    u32 bits = reg_read_as(c, packed_reg, i32_type), o[3];
                     for (k = 0; k < dims; k++)
                         o[k] =
                             k < count
@@ -6564,13 +6876,12 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                                          bank2, off2, indexed, ldc);
             if (textures[slot].flags & SNX_TEX_INDEXED) direct_swap_element(c, slot);
             /* a 1D texture is bound as a 2D one of height 1 */
-            u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array));
+            u32 x = reg_read_as(c, a + array, c->f32_type);
             u32 y = type == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
-                              : spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 1));
+                              : reg_read_as(c, a + array + 1, c->f32_type);
             u32 coords =
                 type < 2 ? spv_emit_vec2_construct(&c->emit, vec2, x, y)
-                         : spv_emit_vec3_construct(&c->emit, vec3, x, y,
-                                                   spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 2)));
+                         : spv_emit_vec3_construct(&c->emit, vec3, x, y, reg_read_as(c, a + array + 2, c->f32_type));
             u32 lod = spv_emit_image_query_lod(&c->emit, vec2, c->sampled_type[slot], c->sampler[slot], coords);
             u32 mask = B(w, 31, 4), dst = d;
             for (u32 component = 0; component < 4; component++) {
@@ -6602,7 +6913,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                      !direct_bindless_matches(&textures[slot], bank, handle_count, bank2, off2, indexed, ldc))))
                 slot++;
             if (textures[slot].flags & SNX_TEX_INDEXED) direct_swap_element(c, slot);
-            u32 x = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array));
+            u32 x = reg_read_as(c, a + array, c->f32_type);
             u32 y = type == 0
                         ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                         : spv_emit_bitcast(&c->emit, c->f32_type,
@@ -6611,8 +6922,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
             if (!array && type != 3)
                 coords = spv_emit_vec2_construct(&c->emit, vec2, x, y);
             else {
-                u32 z =
-                    type == 3 ? spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, a + array + 2)) : array_layer(c, a);
+                u32 z = type == 3 ? reg_read_as(c, a + array + 2, c->f32_type) : array_layer(c, a);
                 if (type == 3 && array) {
                     u32 four[4];
                     four[0] = x;
@@ -6643,10 +6953,10 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                     ptp_source = source;
                     source += 2;
                 }
-                if (shadow) dref = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, source));
+                if (shadow) dref = reg_read_as(c, source, c->f32_type);
             } else {
                 if (B(w, 51, 1)) { offset = direct_gather_offset(c, reg_read(c, b), 0, 0, i32_type, vec2_i32); }
-                if (shadow) dref = spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, b + B(w, 51, 1)));
+                if (shadow) dref = reg_read_as(c, b + B(w, 51, 1), c->f32_type);
             }
             /* a compare gather of a color texture gathers its first components and compares them in the shader */
             int indexed_dc = dref && shadow && (textures[slot].flags & SNX_TEX_INDEXED);
@@ -6801,9 +7111,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
                         &c->emit,
                         spv_emit_interface_scalar_pointer(&c->emit, 3, c->u32_type, sample_mask_output, 0, c->zero),
                         reg_read(c, reg));
-                if (depth_output)
-                    spv_emit_store(&c->emit, depth_output,
-                                   spv_emit_bitcast(&c->emit, c->f32_type, reg_read(c, reg + 1)));
+                if (depth_output) spv_emit_store(&c->emit, depth_output, reg_read_as(c, reg + 1, c->f32_type));
                 if (push && (target & 15)) alpha_test(c, push, push_pointer, alpha);
             }
             if (c->discarded) { /* the lane leaves the flow, and a discarded one is discarded after it */
@@ -6815,6 +7123,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
         }
         /* no texture is sparse, so every texel a fetch reads is resident */
         pred_write(c, sparse_predicate(w, op), c->false_value);
+        c->guard = 0;
         if (guard_merge) {
             if (op != O_EXIT || bar_phases || c->discarded) spv_emit_branch(&c->emit, guard_merge);
             spv_emit_label(&c->emit, guard_merge);
@@ -6923,6 +7232,7 @@ u32* shader_to_spirv(const u8* code, u32 max_bytes, int stage, ShaderInfo* si, s
     spv_emit_function_end(&c->emit);
     u32* result = spv_emit_finish(&c->emit, word_count);
     spv_emit_destroy(&c->emit);
+    free(c->ftz);
     free(c);
     free(case_labels); /* the literals and block starts too */
     free(region_end);

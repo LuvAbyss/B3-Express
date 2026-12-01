@@ -423,6 +423,7 @@ int vk_compute_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return 0;
 }
 void vk_compute_land(void) {
+    if (g_gpu_release_only == 1 && !g_cs_any) return; /* as release.c's host_free */
     vk_lock();
     cs_land();
     vk_unlock();

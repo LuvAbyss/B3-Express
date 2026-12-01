@@ -48,6 +48,7 @@ enum {
     OP_FMUL = 133,
     OP_LOGICAL_AND = 167,
     OP_LOGICAL_NOT = 168,
+    OP_SELECT = 169,
     OP_FORD_LT = 184,
     OP_FUNORD_LT = 185,
     OP_FORD_GT = 186,
@@ -334,6 +335,8 @@ int dither_patch(uint32_t** spv_io, size_t* words_io, int mode, float fade_test,
                 if (in) cur[b[1]] = 1;
             } else if (o == OP_LOGICAL_NOT) /* FSETP's complement predicate */
                 continue;
+            else if (o == OP_SELECT && nb >= 5 && id_ok(&m, b[2]) && cur[b[2]])
+                continue; /* a guarded instruction that only computes: its write keeps the old value (c->guard) */
             else if (o == OP_BRANCH_COND && nb >= 3 && id_ok(&m, b[0]) && cur[b[0]]) {
                 if (id_ok(&m, b[1]) && kill[b[1]] && mt.nbranch < 8) mt.branch[mt.nbranch++] = q;
             } else if (has_result(o) && nb >= 3) {

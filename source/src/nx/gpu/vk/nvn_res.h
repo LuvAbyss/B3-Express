@@ -93,6 +93,8 @@ enum { NVN_B_CB0, NVN_B_CB1, NVN_B_CB2, NVN_B_UBO, NVN_B_UBO_ZERO, NVN_B_SSBO, N
 u32 vk_nvn_stage_check(int mod, const NvnStageBind* b, u64* ok, u64* fail, void (*why)(const char*));
 /* the fragment key's texture masks for module mod's textures as b binds them */
 void vk_nvn_tex_key(int mod, const NvnStageBind* b, NvnStageKey* key);
+u64 vk_nvn_gate(void); /* the last submission so far, and whether the GPU has finished one */
+int vk_nvn_gate_done(u64 gate);
 void vk_nvn_live_fence(void); /* nvnCommandBufferFenceSync in a list */
 void vk_nvn_frame(void);      /* a present: textures are looked up again */
 void vk_nvn_slots_dump(void); /* logs where in which constant buffer the modules found handles and buffer addresses */
@@ -167,6 +169,8 @@ enum {
     RPT_N
 };
 void vk_nvn_time_add(int kind, u64 ns);
+/* the clock those times are taken with: about 20 reads a draw, so the processor's counter where there is one */
+u64 vk_nvn_ns(void);
 void vk_nvn_replay_end(u64 present_gpu, u64 present_cpu, const char* out);
 /* SNX_NVN_LIVE (phase 4 step 4.1): the replay's commands every frame, into the renderer's command buffer, in images
    kept from frame to frame. live_window(1) takes vk_lock and ends the renderer's pass; every replay command of a

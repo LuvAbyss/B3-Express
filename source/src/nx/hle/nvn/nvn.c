@@ -186,13 +186,12 @@ static void trace_sync_wait(CPU* RESTRICT c, NvnFn* f) {
 /* what g_disp runs for every routed function */
 static void nvn_entry(CPU* RESTRICT c, u64 pc) {
     NvnFn* f = fn_find(pc);
-    u64 n;
     if (!f) { /* not one of ours: the interpreter finds the function */
         snx_interp_entry(c, pc);
         return;
     }
-    n = __atomic_fetch_add(&f->calls, 1, __ATOMIC_RELAXED);
-    if (g_trace) {
+    if (g_trace) { /* the count too: a locked add on every call of every thread, 5% of the runtime's samples */
+        u64 n = __atomic_fetch_add(&f->calls, 1, __ATOMIC_RELAXED);
         u64 total = __atomic_add_fetch(&g_total, 1, __ATOMIC_RELAXED);
         if (!n) LOG("nvn-trace: first call %s\n", f->name);
         if (total == __atomic_load_n(&g_next_dump, __ATOMIC_RELAXED)) {

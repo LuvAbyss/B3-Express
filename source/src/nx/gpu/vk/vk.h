@@ -111,6 +111,10 @@ void vk_mem_log(void);   /* one line: video memory by kind, and the process's us
 /* cmd.c */
 void vk_cmd_init(void);
 VkCommandBuffer vk_cmd(void); /* the current frame's command buffer, begun on first use */
+/* defer.c: vk_lock held. The commands of cb, just begun, are recorded on their own thread; NULL: none, after a flush */
+void vk_defer_begin(VkCommandBuffer cb);
+void vk_defer_flush(void);
+void vk_defer_set(VkDescriptorSet set, VkDescriptorUpdateTemplate tmpl, const void* data, size_t size);
 /* size bytes of the current frame's staging memory (host visible, flushed when the frame is submitted), valid until
    that frame's work is done */
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off);
@@ -149,6 +153,7 @@ void vk_barrier(VkCommandBuffer cb, VkImage img, VkImageAspectFlags aspect, VkPi
                 VkAccessFlags2 dst_access, VkImageLayout to);
 /* a descriptor set from the current frame's pools, freed when the frame is reused */
 VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
+int vk_desc_alloc_n(const VkDescriptorSetLayout* layouts, u32 n, VkDescriptorSet* sets); /* n of them, or 0 */
 /* a descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` sets of the stage layouts (gpu/vk/pipeline.c) */
 #define VK_POOL_TYPES 5 /* descriptor types in a set: uniform, storage buffers, textures, images, texel buffers */
 void vk_pool_sizes(VkDescriptorPoolSize* sz, u32 sets);

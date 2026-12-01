@@ -110,3 +110,8 @@ needs the bytes there, merging against the snapshot taken when it was filled so 
 the game's, and landing idle buffers without a wait, comes from [Witch Time](https://github.com/Zexyen/Witch-Time)
 (`runtime/nvn_vk_draw.c`, its "CB" compute buffers, GPL-3.0-or-later). The code is written for this renderer's video
 memory copies.
+
+The smaller shaders (`src/nx/gpu/shader/spirv_emit.c` constant reuse and `spv_emit_flush_subnormal`,
+`spirv_translate.c` register values, flush marks and guarded selects) are ported from
+[ScarletNX](https://github.com/scarletnx/ScarletNX) commit `250fde5791` (GPL-3.0-or-later), made after this copy was
+taken. Its `reg_flushed_at` is corrected here.

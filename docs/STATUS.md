@@ -15,9 +15,189 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | | |
 |---|---|
 | Latest release | 0.4.0 (2026-11-25), packaged from `ae50a1f` (runtime `e06153c1`); the user publishes it on GitHub |
-| Installed in `output/` | runtime `792e79f2` from 2026-11-23 (before issue 17's fix). Rollback folders `diagnostics/install-2026112*` |
+| Installed in `output/` | runtime `eefe3eed` from 2026-11-29 (smaller shaders, less CPU time a draw, the camera at the console's pace, commands on their own thread). Rollback folders `diagnostics/install-2026112*` |
 | Played | the AMD fixes on the RX 6700 XT (2026-11-16) and on an NVIDIA card (2026-11-17). Issue 17's fix by the reporter on Vega (2026-11-24) |
 | Next | 90 FPS step 2 and the mouse camera by hand; the clouds on Vega (issue 17's last report); FSR 3.1: plan below, not started |
+
+## The game builds a frame while the one before is recorded (2026-11-30; installed (rollback install-20261130), played by hand)
+
+- **Why:** the 45 FPS jump onto the platform before the Japanese gate (next section): 6 ms of game and 11 to 12 ms of recording, one
+  after the other.
+- **Cause:** after a submit the game's draw thread polls one sync (`nvnSyncWait`, timeout 0, tens of thousands of times) until
+  the GPU is done with that frame, and only then builds the next. Releases also needed `vk_lock`, held through a window, in three
+  places: performing one, landing compute at a job's end, and every pushbuffer read while any release is queued.
+- **Why it looks safe:** every range read through `rp_read_buf` up to 4 MiB was hashed and compared at the next submit, in the gate
+  area, the fight route and chapter 4's boss (up to 6,000 ranges a frame). Only the exposure constants changed among those
+  logged. They are in three copies and the change is the frame's own GPU copy. The wait looks like a limit of one frame in flight.
+- **Mechanism:** the limit becomes two. The poll is answered as signaled while the frame is recorded, once the GPU has finished the
+  frame before it. Only on the thread that submits, for a sync that was the one thing it polled for 30 frames, and in
+  frames of 500 draws or more, so most loads, menus and movies wait as before. The sync, its releases and all other waits
+  stay real. In release-only mode with nothing pending, a release is queued and performed without `vk_lock`, and reads that
+  concern no queued release take none. `SNX_NVN_OVERLAP=0` turns the early answer off (not the lock change).
+- **Files:** `hle/nvn/cmdlist.c` (`ov_submit`, `ov_poll`), `gpu/vk/release.c`, `gpu/vk/compute.c`, `gpu/vk/nvn_res.c` and `.h` (the
+  gate). Candidate `diagnostics/parallel-20261130/candidate.exe` (`6922f317`), on top of `eefe3eed`.
+- **Measured** (RTX 3080, Ryzen 7 5700X3D, resolution 1, the early answer off and on): gate area (about 1,810 draws, 120 asked) 15.2 to
+  11.7 ms, 66 to 85 FPS (11.1 ms and 90 FPS before the last lock fix, which the boss needs). Chapter 4's boss (90 asked) 15.4 to
+  11.2 ms, 65 to 89 FPS, p99 20 to 17 ms. Held to 4 threads the gate area went 19.9 to 14.3 ms. Held to 6 threads, before
+  the last lock fix, 15.5 to 11.9. At 60 the frame times are the same on and off.
+- **Checked:** the fight route exits 0 and its pictures match by eye, saves unchanged. It overlaps few frames. The video memory check
+  found 0 stale blocks of 7,307 in a build with the threshold at 1. The validation layer's messages were the same on and off, with the
+  overlap in up to half the frames, before the last lock fix.
+- **Played by hand** (2026-11-30, 12 minutes at 90, `diagnostics/play-20261130/b.log`): the user says FPS improved very well. No crash,
+  device lost or stale line. Almost every 600-frame report is 88 to 90 FPS, the lowest 81.1 (435 s). At the platform and gate
+  84 to 90 (the old build's lowest report in its play, 62.6). Different plays, so not a like for like comparison.
+- **Left:** (1) of the 200 frames over 16 ms with 2,400 draws or more, 182 had 3 ms or more of game before recording, so most likely
+  weren't overlapped. Why isn't known (the 30-frame streak broken, or the GPU not done with the frame before). (2) A frame where
+  dispatches take about 10 ms, 69 in 727 s. The old build has it too (14 in 190 s), so it isn't from this change. Cause not known.
+- **Not done:** Not on AMD or Intel. The final build wasn't run under the
+  validation layer. Buffers over 4 MiB and textures the game rewrites weren't compared. Not proven: that the game reads back
+  nothing the GPU wrote right after that wait, and frees nothing right after it. Input latency not measured. No unit test.
+
+## Open: 45 FPS jumping onto the fallen street platform (cause measured 2026-11-30, a fix installed and played: much better)
+
+- **What:** the user, on `eefe3eed`: every jump onto the tilted slab of paved street right before the Japanese gate, at the start of
+  chapter 3, drops to 45 FPS at the lowest. Picture and first log: `diagnostics/play-20261129/` (`platform-45fps.webp`, `third.log`).
+- **Cause:** the CPU. The user played the place again on 2026-11-30 with `SNX_NVN_SLOW_MS=16` (`diagnostics/play-20261130/a.log`, read
+  with `slow.py`). From 90 to 190 s the slow frames take 17 to 18 ms on average: 2,600 to 3,000 draws, 11.3 to 12 ms of
+  recording (about 4 us a draw) after 5.7 to 6.3 ms of the game's work, one after the other. The worst take 20 to 24 ms, with
+  recording up to 16.7 or the game's work up to 9.9. The pacer holds none of them, and the GPU needs 7 to 9.7 ms.
+- **Where recording goes** (the worst report, 62.6 FPS, 2,610 draws, 9.45 ms a frame): the draws' own work 5.91, descriptor sets
+  2.56, commands 0.78, guest memory mirror 0.89. The game's own wait is 6.13.
+- **Tried:** a throwaway build where `rt_wait` returns at once: no gain, since the releases still waited for `vk_lock` (above).
+- **No setting left for a player:** "Highest model detail" was already off in that play (`model_lod=0` in the ini, no `model_lod`
+  line in the log), as the user said. The plays of 2026-11-29 had it on.
+- **Left:** the frames that still take 17 to 25 ms there (above). Recording alone (up to 16.7 ms) still limits the worst frames.
+  The jump itself isn't reproduced unattended (writing the player's height doesn't move the player).
+
+## Commands recorded on their own thread (2026-11-29; installed (rollback install-20261129c))
+
+- **Why:** the user's play of `eb6e7243` dropped from 90 to 60 to 70 FPS after the jump up to the Japanese gate and through much
+  of the boss fight. In its log (`diagnostics/play-20261129/second.log`) both are draws: 2,468 a frame at 60.7 FPS
+  (recording 12.9 ms after 3.5 ms of the game's work), 1,970 to 2,219 at 66 to 70 (9.5 to 10.2 after 4.5 to 5.0). Game
+  and recording are one after the other, so each millisecond off recording counts in full.
+- **Mechanism:** volk's `vkCmd*` pointers are replaced by functions that copy the arguments into a 1 MiB ring, which a
+  thread plays back in order into the command buffer. Descriptor sets are written there too, before the commands that
+  bind them. Rare commands wait for the thread and record directly. `vk_submit` waits for the rest, so the submit
+  and the game's sync come after it as before. Off with fewer than 6 hardware threads, or `SNX_VK_DEFER=0`.
+- **Files:** `gpu/vk/defer.c` (new), `cmd.c`, `vk.h`, `nvn_res.c` (a set's data packed for its template),
+  `src/nx/CMakeLists.txt`. Candidate `diagnostics/record-thread-20261129/candidate.exe` (`eefe3eed`).
+- **Measured** (RTX 3080, Ryzen 7 5700X3D, Asakusa street, 1,840 draws, resolution 1, 90 asked, two runs each in turn): 64 FPS off,
+  80 to 82 with the commands, 84 to 85 with the sets as well. Recording 11.6 to 7.4 ms. Chapter 4's boss 70 to 80 FPS.
+  Held to 6 hardware threads 57 to 70 FPS, to 4 51 to 54 (forced on there).
+- **Checked:** the Vulkan validation layer's messages are the same with it on and off, none about threads (2,500 frames'
+  setting, the fight route). The route's pictures match. All runs exited 0, saves unchanged.
+- **Not done:** not played by hand, not on AMD or Intel, not measured at 1.6x in those views. No unit test of the
+  ring. In the gate view 12.9 ms should become about 8 and 60 FPS about 80, an estimate.
+
+## The camera keeps the console's pace above 30 (2026-11-29; installed (rollback install-20261129b))
+
+- **Why:** the user felt chapter 4's boss sped up at 90 FPS. The fight isn't: its clock runs at 1.000 of real time at
+  30, 60 and 90, and the monsters' positions and animations follow the 30 FPS run's. Its camera was too fast.
+- **Cause:** the camera manager (`main+0x626404`) closes a fixed part of its distance every update, however many there
+  are: 0.10 in that fight, 0.15 in play. The fight is ride play (state flag 16, measured steps), which the Switch updates 30
+  times a second, so its camera turned 2x as fast at 60 and 3x at 90. In normal play it was 1.5x as fast at 90 as at 60.
+- **Mechanism:** the rate becomes 1 - (1 - k)^n, n being the update's share of a console update: half the step in ride
+  play, the whole step in other play above 60 Hz. Fixed-step scenes and normal play at 60 keep the stock rate. The hook
+  point was already in the game code (chapter select), so nothing is recompiled. It is now set at 60 too, for ride play.
+- **Files:** `hle/scene60.c`, `tests/scene60_counters.c` (94 checks pass). Candidate
+  `diagnostics/camera-rate-20261129/candidate.exe` (`eb6e7243`), on top of `68128398`.
+- **Measured** (`isolated-cam`, headless): the fight's rate at 60 from 0.1000 to 0.0513, at 90 (69 FPS reached) about
+  0.04, as the formula gives. Asakusa street at 60 unchanged at 0.1500. The fight route (9,000 frames, 90) and the
+  rest exited 0, saves unchanged.
+- **Not done:** not played by hand. The mouse and the stick's camera follow more softly at 90, as they did at 60. Frame
+  counters in ride play still count 60 a second where the Switch counts 30 (one found in this fight, `main+0xdb59c`,
+  compared with 30.0). The prompts of the spider ride (`eva142`) need steps of 1.0 and get 0.667 at 90: not run.
+
+## Chapter 3's drop to 60 FPS (2026-11-29, found, no fix)
+
+- **Cause:** the number of draws in the view. In Asakusa street (`p180_kaminarimonArea`, 90 FPS asked, resolution 1) one
+  direction has 600 draws at 89.7 FPS, the other 1,800 to 1,900 at 61 to 64. The user's play: 2,675 draws, 60.8 FPS.
+  Recording takes about 6 us a draw (11 to 12.4 ms there), and the game's own 4 ms comes before it, not beside it.
+- **Highest model detail** (`model_lod=1`, on in the user's settings) is about a fifth: off, the same turn goes from 1,919
+  to 1,546 draws, 60.9 to 71.9 FPS, and 1,810 to 1,414, 66.8 to 80.2. GPU 11.3 to 9.4 ms. Its two parts (finest levels,
+  hidden meshes kept) weren't separated.
+- **Witch Time's PR 271** (polls answered beside the replay) doesn't apply: our game polls memory itself, and a sync is
+  released only after its window is recorded, which the dynamic buffers need.
+- **Confirmed by the user** in the same play of `68128398`: fog fine, no smearing in the Kraken fight.
+- **Test tool:** `diagnostics/camera-rate-20261129/probe/`, throwaway builds that jump straight to a phase
+  (`SNX_PROBE_PHASE`), scan for counters and log the camera's rate (`ph.sh`, `build.sh`).
+- **Left:** recording on several threads, the only lead large enough for 90 in these views.
+
+## Less CPU time a draw (2026-11-29; installed (rollback install-20261129), not released)
+
+- **Why:** recording is the render thread's work, about 6 us a draw. In chapter 3's heaviest stretch it took 13.6 ms a
+  frame on the build before, against 11.1 ms for 90 FPS. The profile of the smaller shaders' build showed much of it
+  done again and again: about 20 clock reads a draw (a tenth of the runtime's samples), each texture looked up three
+  times, every replay image searched for every texture, the driver called once a descriptor set.
+- **Mechanism:**
+  - The draws' times come from the processor's time stamp counter, scaled against `plat_ns` (`vk_nvn_ns`). Each part
+    ends where the next begins, and the driver's share of a set is timed one set in 8.
+  - `rp_target_of` keeps its answer by address and size until an image comes or goes (`g_rp_tchange`).
+  - `rp_tex_ready` hands its lookups to `rp_stage_set`, which takes them only while the texture's key, its frame and
+    the images are still the same.
+  - Descriptor sets are allocated 16 at a time and written by a template for each module.
+  - Sets and vertex buffers bound already in the pass aren't bound again. Vertex and fragment sets go in one call.
+  - `pipe_get` tries the last pipeline first: each draw asks twice. The fragment stage's bindings are resolved once.
+  - `nvn_entry` counts calls only when traced. A list's commands are found by table, not by 27 comparisons each.
+  - The mirror's scans step over eight blocks with nothing in the copy, or straight to the next GPU block.
+- **Files:** `gpu/vk/nvn_res.c`, `nvn_res.h`, `cmd.c`, `vk.h`, `hle/nvn/cmdlist.c`, `nvn.c`. Candidate
+  `diagnostics/draw-cost-20261129/candidate.exe` (`68128398`), with the smaller shaders.
+- **Measured** (RTX 3080, fight route at 90 FPS, 1.6x, dither 3, about 420 draws a frame, runs in turn with the smaller
+  shaders' build `bf16d16c`): recording 3.43 to 3.01 ms (means of 4 and 2 runs), and 4.70 to 4.16 ms in two more pairs
+  while the whole machine ran slower. 12 % less both times, 1.0 to 1.3 us a draw. Descriptor sets 27 % less, textures
+  ready 24 to 28 %, draw setup outside them 12 %, mirror 15 %. The commands themselves, 25 % of recording, are the
+  driver's and stayed. GPU time 5 to 8 % less in every pair, its cause not looked for.
+- **The smaller shaders on the GPU:** 5.37 ms a frame (one run) to 4.55 and 4.50 (two runs) on the same route, 15 %.
+- **Checked:** a throwaway build compared four shortcuts with the old path: 26.8 million image lookups, 11.6 million
+  handed over textures, 6.6 million pipeline lookups, 325 million mirror blocks, no difference. The skipped
+  binds weren't compared, only seen in the pictures. The Vulkan validation layer reports the same 5 messages, as often, before and after. `SNX_NVN_VRAM_CHECK=1`: 7,022 blocks, STALE 0. Still
+  screens the same. Saves unchanged.
+- **Tried, left out:** stepping over the data words of dropped pushbuffer methods. Most of that stream is one-word
+  commands, and the GPU thread's samples fell only 15 %.
+- **Not done:** chapter 3 not run (no recording that replays in step). By draws its 13.6 ms would become about 11 ms,
+  an estimate. Not played by hand, not run on AMD or Intel. The 5 validation messages are older faults:
+  indirect buffers made without `INDIRECT_BUFFER` usage, and a view of another type than a shader declares. One GPU time
+  line of a run of the old build read 2,134,719,876 ms, a fault of the log's query, not looked into.
+
+## Smaller shaders (2026-11-29; installed (rollback install-20261129), not released)
+
+- **Why:** preparation's time is the driver's compile, and most of what it compiled was not the game's. On the RTX
+  3080 47.7 % of chapter 3's SPIR-V was software subnormal flushes (this driver has no FP32 flush mode) and 18.1 % was
+  the same constants declared again.
+- **Mechanism** (port of ScarletNX `250fde5791`): one `OpConstant` per type and value (`spirv_emit.c`). A register read
+  again in its block takes the value it holds, without a load and bitcast. A flush is a float test, left out where the
+  value is known to have no subnormal. A predicated instruction that only computes becomes a select, with no branch
+  around it (`spirv_translate.c`).
+- **Two faults of the patch, fixed here:** `reg_flushed_at` took an FTZ instruction for the last writer of the three
+  registers after its own, so subnormals went unflushed (found by `same.py`, 21 of 61 stages differed). The GLSL import
+  was missing in stages that only needed it for the flush's test.
+- **Object fade:** `dither.c` lost 25 of 429 fading stages, whose predicated instructions are selects now. It knows
+  them again: the same 429.
+- **Kraken goo:** its 8 stages (chapter 14) were known by a hash of their translated SPIR-V. That hash held only at
+  resolution 1 without FSR, for this GPU's float modes, and no longer matches since a later translator change (today's
+  translator with the same draw keys gives none of the 2 checked, so the fix was dead in 0.4.0 and 0.4.1). They are now
+  known by the hash of the game's program (`shader_hash`), found for all 8 by translating the corpus with that day's
+  translator under every set of unfed inputs.
+- **Prepared shaders:** `prep_gpu` carries a translator generation, so a player's earlier preparation counts as stale
+  and the progress bar comes once after the update. Without it every stage would compile at its first draw.
+- **Files:** `gpu/shader/spirv_emit.c`, `.h`, `spirv_translate.c`, `gpu/vk/dither.c`, `gpu/vk/nvn_res.c`. Candidate
+  `diagnostics/shader-size-20261129/candidate.exe` (`bf16d16c`).
+- **Measured** (RTX 3080, 5,797 stages, shader cache empty, modules changed by an unused constant so the driver's own
+  cache has none, two passes each, opposite order): 129.0 and 129.5 s before, 124.2 and 126.1 s with the constants
+  alone, 81.7 and 82.5 s with all of it. 36 % less. Words: chapter 3 29.0 to 13.8 million, all the game's programs 324.5
+  to 151.0 million, with AMD's flush mode 11.4 to 7.4 million. The pipeline cache after the pass: 250 to 203 MB.
+- **Checked:** `spirv-val` on 6,767 modules, none refused. `same.py` runs each module before and after on the same
+  random inputs, subnormals and NaN among them: 6,045 corpus modules, 722 of chapter 3 and the same 722 with AMD's
+  modes, no difference. About 4 % of those runs loop until cut off and prove nothing, 4 of 672 sampled modules in all
+  their runs. The fight route at 90 FPS, run to the end three times: still screens the same within 0.2 of
+  255 (moving ones differ, the fights drift), no untranslated stage. Frame times with warm caches no worse. Recording
+  the same. GPU load 45 % before, 35 and 39 % after, too few runs to call a gain. The first play after a preparation
+  still waited 1.2 s in all for pipelines the preparation doesn't cover, 0.73 s of it in one frame, 0.2 s in the next
+  play. The old build's run had warm caches, so there is no like for like number.
+- **Not done:** not played by hand. Not run on AMD or Intel, where less is gained (no software flush).
+  Kraken goo not looked at in chapter 14. The float test's result for subnormals was checked by the interpreter and by
+  ScarletNX on an RTX 4090, not bit for bit on this GPU. The other ScarletNX optimizations (`29e98f0828`,
+  `0aec558b05`) are not ported.
 
 ## Release 0.4.1 (2026-11-28)
 
