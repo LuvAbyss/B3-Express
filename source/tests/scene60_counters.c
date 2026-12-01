@@ -95,7 +95,21 @@ int main(void) {
         CHECK(fabsf(left90 - left60) < 1e-5f, "ease at 90: %g left, %g at 60", (double)left90, (double)left60);
         CHECK(ease_rate(k, 1.0f) == k && ease_rate(1.0f, 0.5f) == 1.0f && ease_rate(0.0f, 0.5f) == 0.0f, "ease stock");
     }
-    /* the chapter select's camera eases only in an update the map ran in, or the next */
+    /* a second of the camera closes in as far at 60 and 90 as on the console, 30 updates of it in ride play and 60 else */
+    {
+        unsigned hz;
+        for (hz = 60; hz <= 90; hz += 30) {
+            f32 step = 60.0f / (f32)hz, ride = ease_rate(0.1f, camera_step(step, 0, 1));
+            g_vi_hz = hz;
+            CHECK(fabsf(powf(1.0f - ride, (f32)hz / 30.0f) - 0.9f) < 1e-5f, "ride camera at %u", hz);
+            CHECK(fabsf(powf(1.0f - ease_rate(0.15f, camera_step(step, 0, 0)), (f32)hz / 60.0f) - 0.85f) < 1e-5f,
+                  "camera at %u", hz);
+            CHECK(camera_step(step, 1, 1) == 1.0f, "fixed-step scenes keep the stock rate");
+        }
+        g_vi_hz = VI_REFRESH_HZ;
+        CHECK(camera_step(1.7f, 0, 0) == 1.0f && camera_step(2.0f, 0, 1) == 1.0f, "stock at 60 and ride at 30");
+    }
+    /* the chapter select's step goes to the camera only in an update the map ran in, or the next */
     {
         g_main = 0;
         g_ease_step = 0.5f;

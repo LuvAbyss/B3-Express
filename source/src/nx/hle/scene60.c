@@ -89,8 +89,9 @@ static const u32 k_counters[][2] = {
 
 /* Smoothings x += k (T - x) an update close in 1.5x as fast at 90. Before each, k becomes 1 - (1 - k)^step, what updates
    of this length add up to in a 60 Hz frame's time. Witch Time's (fps_ease, lifter/eh.rs FPS_EASE_SITES, measured on
-   the chapter select at 120: a hop's glide back to 0.25 s to 90 %). The camera manager's easing serves every camera,
-   whose rates aren't read, so it is eased only while the chapter select runs (its update this update or the last) */
+   the chapter select at 120: a hop's glide back to 0.25 s to 90 %). The camera manager closes the same part of its
+   distance every update, 30, 60 or 90 of them a second (0.15 in play, 0.1 in chapter 4's boss). The console updates
+   ride play 30 times a second and the rest 60, so its rate follows those; fixed-step scenes keep the stock rate */
 #define EASE_RING   0x91f1c8 /* fmla v0.4s, v3.4s, v1.s[0]: the chapter select's ring eases to the aim, k in s1 */
 #define EASE_MAP    0x91dba8 /* stp x29, x30, [sp, #-0x50]!: the chapter select's update starts */
 #define EASE_CAMERA 0x626404 /* add x8, x19, #0x1f0: right after the camera manager loads its rate into s0 */
@@ -102,6 +103,7 @@ static f32 g_play_owed;            /* 60 Hz frames of play not yet counted, unde
 static int g_count_skip;           /* this update completes no 60 Hz frame: counters stay. Atomic, read on any thread */
 static f32 g_count_part = 1;       /* this update's 60 Hz frames, at most 1: the share of a float's amount */
 static f32 g_ease_step = 1;        /* this update's 60 Hz frames, the power of a smoothing's 1 - k */
+static f32 g_camera_step = 1;      /* the same for the camera, in the updates the console would have made */
 static u64 g_updates;              /* the updates the main loop's clock started */
 static u64 g_map_update = (u64)-2; /* the last update the chapter select ran in */
 static int g_one_step;             /* this fixed-step frame runs one logic step */
@@ -195,6 +197,12 @@ static void keep_movie_flag(CPU* RESTRICT c) {
     }
 }
 
+/* this update's share of a console update of the camera: ride play has 30 a second, other play 60 (stock at 60) */
+static f32 camera_step(f32 step, int fixed, int ride) {
+    if (fixed || !(step > 0.0f)) return 1.0f;
+    return ride ? step * 0.5f : g_vi_hz > VI_REFRESH_HZ ? step : 1.0f;
+}
+
 static f32 load_f32(u64 a) {
     f32 v;
     memcpy(&v, GP(a), sizeof v);
@@ -260,27 +268,25 @@ static void count_update(f32 step, int fixed) {
     __atomic_store_n(&g_count_skip, whole == 0, __ATOMIC_RELAXED);
     __atomic_store(&g_count_part, &step, __ATOMIC_RELAXED);
     __atomic_store(&g_ease_step, &ease, __ATOMIC_RELAXED);
-    __atomic_add_fetch(&g_updates, 1, __ATOMIC_RELAXED);
 }
 
 /* a smoothing's rate for this update's step (1 - k)^step: unchanged at 1.0 */
 static f32 ease_rate(f32 k, f32 step) { return step != 1.0f && k > 0.0f && k < 1.0f ? 1.0f - powf(1.0f - k, step) : k; }
 
-static void ease(CPU* RESTRICT c, int r) {
+static void ease(CPU* RESTRICT c, int r, const f32* by) {
     f32 step;
-    __atomic_load(&g_ease_step, &step, __ATOMIC_RELAXED);
+    __atomic_load(by, &step, __ATOMIC_RELAXED);
     c->v[r].f[0] = ease_rate(c->v[r].f[0], step);
 }
 
 static void ease_hook(CPU* RESTRICT c, u64 pc) {
     u64 n = __atomic_load_n(&g_updates, __ATOMIC_RELAXED);
     if (pc == g_main + EASE_RING)
-        ease(c, 1);
+        ease(c, 1, &g_ease_step);
     else if (pc == g_main + EASE_MAP)
         __atomic_store_n(&g_map_update, n, __ATOMIC_RELAXED);
-    else if (n - __atomic_load_n(&g_map_update, __ATOMIC_RELAXED) <=
-             1) /* the camera's and the map's order isn't known */
-        ease(c, 0);
+    else /* the camera's and the map's order isn't known */
+        ease(c, 0, n - __atomic_load_n(&g_map_update, __ATOMIC_RELAXED) <= 1 ? &g_ease_step : &g_camera_step);
 }
 
 /* the hook's change to the registers before the add or subtract w (1 when it made one) */
@@ -322,6 +328,11 @@ static void clock_update(CPU* RESTRICT c, u64 pc) {
     g_clock(c, pc);
     if (!fixed && g_vi_hz > VI_REFRESH_HZ) measured_floor(clock, carry, sum, count);
     if (loop && g_vi_hz > VI_REFRESH_HZ) count_update(load_f32(clock + CLOCK_STEP), fixed);
+    if (loop) {
+        f32 cam = camera_step(load_f32(clock + CLOCK_STEP), fixed, (state_flags() & FLAG_RIDE) != 0);
+        __atomic_add_fetch(&g_updates, 1, __ATOMIC_RELAXED);
+        __atomic_store(&g_camera_step, &cam, __ATOMIC_RELAXED);
+    }
     if (fixed) {
         u32 flags = state_flags();
         /* in 30 Hz frames: a display frame at g_vi_hz is 30 / g_vi_hz of one */
@@ -375,17 +386,22 @@ static void counters_init(void) {
     }
     for (i = 0; i < COUNTERS; i++) set += (size_t)rt_hook_set(g_main + k_counters[i][0], counter);
     LOG("scene60: %u of %u frame counters count play's time\n", (unsigned)set, (unsigned)COUNTERS);
+}
+
+static void eases_init(void) {
+    size_t i, set = 0;
     for (i = 0; i < sizeof k_eases / sizeof *k_eases; i++) {
         u32 w = 0;
         memcpy(&w, GP(g_main + k_eases[i][0]), sizeof w);
         if (w != k_eases[i][1]) {
-            LOG("scene60: main+0x%x isn't the smoothing it knows: the chapter select eases by frames\n", k_eases[i][0]);
+            LOG("scene60: main+0x%x isn't the smoothing it knows: the camera and the chapter select ease by frames\n",
+                k_eases[i][0]);
             return;
         }
     }
-    for (set = 0, i = 0; i < sizeof k_eases / sizeof *k_eases; i++)
+    for (i = 0; i < sizeof k_eases / sizeof *k_eases; i++)
         set += (size_t)rt_hook_set(g_main + k_eases[i][0], ease_hook);
-    LOG("scene60: %u of 3 smoothings of the chapter select follow play's time\n", (unsigned)set);
+    LOG("scene60: %u of 3 smoothings of the camera and the chapter select follow play's time\n", (unsigned)set);
 }
 
 /* does the word at offset call target? */
@@ -417,6 +433,7 @@ void scene60_init(void) {
         g_vi_hz = (unsigned)g_opt_frame_rate;
         counters_init();
     }
+    eases_init();
     LOG("scene60: title, menus, cutscenes%s at %u, main at %llx\n", g_vi_hz > VI_REFRESH_HZ ? " and play" : "", g_vi_hz,
         (unsigned long long)g_main);
 }
