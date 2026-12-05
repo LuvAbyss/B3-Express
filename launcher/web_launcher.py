@@ -339,6 +339,8 @@ class Api:
         return ''
 
     def check_update(self):
+        if os.environ.get('RECOMPLAUNCHER') == '1':  # it installs every release: an update of ours would fight it
+            return {'error': 'RecompLauncher keeps B3-Express up to date.'}
         try:
             release = L.latest_release()
             tag, page = L.newer_release(L.launcher_version(), release)
@@ -381,7 +383,104 @@ class Api:
         return True
 
 
+BUILT = L.GAME / (L.NAME + '.built')  # the package version the game code was last compiled for by --prepare
+
+
+def say(line):
+    print(line, flush=True)
+
+
+def prepare(game):
+    """RecompLauncher's setup step: the game copied in from game (when it isn't here yet) and its code compiled, no
+    window. Prints progress lines, the reason last when it fails. The exit code"""
+    L.shutil.rmtree(L.GAME / '_copy', ignore_errors=True)  # a run that was ended midway
+    L.shutil.rmtree(L.WORK, ignore_errors=True)
+    if not (L.GAME / (L.NAME + '.exe')).is_file():
+        say(f'B3-Express\'s own file {L.GAME / (L.NAME + ".exe")} is missing. Install B3-Express again.')
+        return 1
+    if L.game_running() or L.game_running('scarletnx'):
+        say('Close the game first, then set it up again.')
+        return 1
+    if not L.installed():
+        source = Path(game.strip('" ')) if game else None
+        if source is None:
+            say('wrong-input game Choose your extracted game, the folder holding exefs and romfs.')
+            return 1
+        if not L.has_game(source):
+            say('wrong-input game That folder doesn\'t hold both exefs and romfs. Choose the folder that has the two of them.')
+            return 1
+        problem = L.version_problem(source)
+        if problem:
+            say('wrong-input game ' + problem.replace('\n', ' '))
+            return 1
+        if any((L.DATA / name).exists() for name in ('exefs', 'romfs')):
+            say(f'{L.DATA} already has part of a game. Remove its exefs and romfs, then set it up again.')
+            return 1
+        free = L.shutil.disk_usage(L.GAME).free / 2**30
+        if free < L.FREE_GB:
+            say(f'This drive has {free:.0f} GB free, and the game needs about {L.FREE_GB} GB.')
+            return 1
+        if L.STAMP.exists():  # code without files is from something else: it counts only once built from these
+            L.STAMP.unlink()
+        say('progress 0 Copying your game files')
+        L.copy_game(source, lambda pct: say(f'progress {pct / 200:.3f} Copying your game files'))
+    problem = L.version_problem()
+    if problem:
+        say(f'{problem}\nRemove exefs and romfs from {L.DATA}, then set it up again.')
+        return 1
+    version = L.launcher_version()
+    try:
+        current = BUILT.read_text(encoding='ascii').strip() == version
+    except OSError:
+        current = False
+    if current and L.module_ready():
+        say('progress 1 Already built')
+        return 0
+    free = L.shutil.disk_usage(L.GAME).free / 2**30
+    if free < L.BUILD_FREE_GB:
+        say(f'This drive has {free:.0f} GB free, and compiling needs about {L.BUILD_FREE_GB} GB.')
+        return 1
+    BUILT.unlink(missing_ok=True)  # written only once a build has finished
+    say('progress 0.5 Compiling the game code for this PC')
+    problem = L.build_code(lambda got: say(f'progress {0.5 + got[0] / max(got[1], 1) / 2:.3f} '
+                                           'Compiling the game code for this PC'))
+    if problem:
+        say(f'Compiling the game code failed. The log is in {L.LOGS / "build-code.log"}.\n{problem}')
+        return 1
+    BUILT.write_text(version + '\n', encoding='ascii')
+    say('progress 1 Ready to play')
+    return 0
+
+
+def play(extra):
+    """RecompLauncher's Play: the game as the window's Play starts it, the player's launch options after ours. Its exit
+    code"""
+    L.keep_last_log()
+    L.record_drivers(L.GAME / 'shader_cache')
+    return subprocess.call(L.launch_command() + extra, cwd=L.GAME, env=dict(os.environ, **L.ENV),
+                           stdin=subprocess.DEVNULL)
+
+
+def cli(args):
+    """B3-Express.exe --prepare [--game=FOLDER] or --play [game options]; None when args are neither"""
+    try:
+        sys.stdout.reconfigure(encoding='utf-8', errors='replace')
+        if args[:1] == ['--prepare']:
+            games = [a[7:] for a in args[1:] if a.startswith('--game=')]
+            return prepare(games[-1] if games else '')
+        if args[:1] == ['--play']:
+            return play(args[1:])
+    except Exception as e:
+        L.log_error(type(e), e, e.__traceback__)
+        say(f'It stopped: {L.error_text(e)}')
+        return 1
+    return None
+
+
 def main():
+    code = cli(sys.argv[1:])
+    if code is not None:
+        sys.exit(code)
     # Windows marks files unpacked from a downloaded zip, and .NET Framework then refuses pythonnet's assembly
     # ("Failed to resolve Python.Runtime.Loader.Initialize", every start in issue 17's log): drop the mark
     try:
