@@ -1,0 +1,90 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "B3-Express",
+  "repo": "LuvAbyss/B3-Express",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your extracted Bayonetta 3 with the 1.2.0 update applied: the folder holding exefs and romfs.",
+      "help": "Dump the game and its 1.2.0 update from your own console and extract them into one folder. B3-Express doesn't read .nup, .nsp or .xci files.",
+      "formats": [{ "type": "folder" }],
+      "check": { "ids": ["01004A4010FEA000"], "nup_build_id": "b47cc79b88b7091ea514b2b725c50ae01c6f00df" }
+    }
+  ],
+  "prepare": {
+    "program": ["B3-Express.exe"],
+    "args": ["--prepare", "--game={input:game}"],
+    "label": "Copying your game files and compiling the game code for this PC",
+    "done": ["{install}/Bayo3_120/Bayo3_120_code.dll", "{install}/Bayo3_120/Bayo3_120.abi"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["B3-Express.exe"],
+    "args": ["--play"]
+  },
+  "saves": ["{install}/Bayo3_120/Bayo3_120_data/save"],
+  "config": [
+    { "id": "main", "format": "ini", "file": [{ "path": "{install}/Bayo3_120/Bayo3_120.ini" }] }
+  ],
+  "settings": [
+    {
+      "id": "fullscreen", "label": "Fullscreen", "group": "Display",
+      "help": "F11 or Alt+Enter also switches while the game runs.",
+      "choices": [
+        { "label": "Off", "set": { "Display/fullscreen": "0" } },
+        { "label": "On", "set": { "Display/fullscreen": "1" } }
+      ],
+      "defaults": { "Display/fullscreen": "0" }
+    },
+    {
+      "id": "frame_rate", "label": "Frame rate", "group": "Display",
+      "help": "60 is the console's. 90 needs a strong PC; the game plays at the same speed.",
+      "choices": [
+        { "label": "60", "set": { "Performance/frame_rate": "60" } },
+        { "label": "90", "set": { "Performance/frame_rate": "90" } }
+      ],
+      "defaults": { "Performance/frame_rate": "60" }
+    },
+    {
+      "id": "vsync", "label": "V-Sync", "group": "Display",
+      "help": "On never tears and shows the newest frame. Every frame waits for the screen. Off can tear.",
+      "choices": [
+        { "label": "Off", "set": { "Graphics/vsync": "0" } },
+        { "label": "On", "set": { "Graphics/vsync": "1" } },
+        { "label": "Every frame", "set": { "Graphics/vsync": "2" } }
+      ],
+      "defaults": { "Graphics/vsync": "1" }
+    },
+    {
+      "id": "prompts", "label": "Button prompts", "group": "Controls",
+      "help": "Auto follows what you play with.",
+      "choices": [
+        { "label": "Auto", "set": { "Controllers/button_prompts": "0" } },
+        { "label": "Switch", "set": { "Controllers/button_prompts": "1" } },
+        { "label": "PlayStation", "set": { "Controllers/button_prompts": "2" } },
+        { "label": "Xbox", "set": { "Controllers/button_prompts": "3" } },
+        { "label": "Keyboard", "set": { "Controllers/button_prompts": "4" } }
+      ],
+      "defaults": { "Controllers/button_prompts": "0" }
+    },
+    {
+      "id": "swap_ab", "label": "Swap A and B", "group": "Controls",
+      "choices": [
+        { "label": "Off", "set": { "Controllers/gamepad_swap_ab": "0" } },
+        { "label": "On", "set": { "Controllers/gamepad_swap_ab": "1" } }
+      ],
+      "defaults": { "Controllers/gamepad_swap_ab": "0" }
+    }
+  ],
+  "folders": {
+    "game": [{ "path": "{install}/Bayo3_120/Bayo3_120_data" }],
+    "logs": [{ "path": "{install}/Bayo3_120" }]
+  },
+  "actions": [
+    { "id": "logs", "label": "Open Logs Folder", "help": "Bayo3_120.log is the last session's.", "open": "logs" }
+  ],
+  "system": {
+    "windows": { "version": "10", "graphics": { "vulkan": "1.3" } }
+  }
+}
