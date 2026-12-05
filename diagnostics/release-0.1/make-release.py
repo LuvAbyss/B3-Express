@@ -27,6 +27,7 @@ subprocess.run([sys.executable, '-I', str(root / 'launcher/exe/build.py'), VERSI
 shutil.copyfile(root / 'launcher/exe/B3-Express.exe', out / 'B3-Express.exe')
 shutil.copytree(root / 'licenses', out / 'licenses')
 shutil.copyfile(root / 'docs/INSTALL.md', out / 'INSTALL.txt')
+shutil.copyfile(root / 'recomplauncher.json', out / 'recomplauncher.json')  # RecompLauncher reads it beside B3-Express.exe
 launcher = out / 'launcher'
 launcher.mkdir()
 for f in ('bayonetta_launcher.py', 'web_launcher.py', 'theme.py', 'code-hints.txt', 'code-tablecalls.txt', 'code-insnhooks.txt', 'README.md', 'ATTRIBUTION.md', 'LICENSE'):
