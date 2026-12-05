@@ -463,6 +463,8 @@ def play(extra):
 
 def cli(args):
     """B3-Express.exe --prepare [--game=FOLDER] or --play [game options]; None when args are neither"""
+    if args[:1] not in (['--prepare'], ['--play']):
+        return None  # the window: pythonw has no stdout
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
         if args[:1] == ['--prepare']:
