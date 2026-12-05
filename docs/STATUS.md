@@ -19,6 +19,29 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | Played | the AMD fixes on the RX 6700 XT (2026-11-16) and on an NVIDIA card (2026-11-17). Issue 17's fix by the reporter on Vega (2026-11-24) |
 | Next | 90 FPS step 2 and the mouse camera by hand; the clouds on Vega (issue 17's last report); FSR 3.1: plan below, not started |
 
+## RecompLauncher support (2026-12-05; not committed, not released, not tried in RecompLauncher)
+
+- **Why:** players can install, set up and play B3-Express from [RecompLauncher](https://recomplauncher.com), where it
+  is listed as `b3-express`, following its developer guide (`docs/DEVELOPERS.md` in elripalda/RecompLauncher).
+- **Mechanism:** `recomplauncher.json` at the root, copied beside `B3-Express.exe` by `make-release.py`. The player
+  picks the extracted folder; RecompLauncher checks title ID `01004A4010FEA000` and the 1.2.0 build ID
+  `b47cc79b...` from `exefs/main`. Setup step `B3-Express.exe --prepare --game=<folder>` (copy, compile, progress
+  lines, `wrong-input game` for a wrong folder, `Already built` when `Bayo3_120.built` names this `VERSION`); Play
+  `B3-Express.exe --play`. Five settings in `Bayo3_120.ini` (fullscreen, frame rate 60/90, V-Sync, button prompts,
+  A/B swap), saves `Bayo3_120_data/save`, Windows 10 and Vulkan 1.3. The starter passes arguments to `python.exe`,
+  waits and returns its code. The update check is off when `RECOMPLAUNCHER=1`. README has the RecompLauncher badge.
+- **Files:** `recomplauncher.json`, `launcher/exe/b3express.c`, `launcher/web_launcher.py`,
+  `diagnostics/release-0.1/make-release.py`, `.gitignore`, `README.md`, `launcher/README.md`.
+- **Measured:** the manifest passes RecompLauncher's schema (jsonschema, draft 7). The rebuilt starter on a throwaway
+  game folder: missing program, no folder, a folder without exefs/romfs and a wrong version each exit 1 with the
+  message; a real compile from the 1.2.0 dump took 179 s, progress 0.5 to 1, exit 0; the second run printed
+  `progress 1 Already built` in 0.3 s. `test_launcher.py` passes.
+- **Not done:** not tried inside RecompLauncher (Easy Setup, Play, settings rows, the Developer tab), and `--play` not
+  run with the real game. The copy branch of `--prepare` not run with a real dump (same `copy_game` as Install). No
+  `.nup`, NSP or XCI input (the guide's preferred Switch format). Graphics quality and screen size are not offered in
+  RecompLauncher (they are pairs of `resolution` and `fsr` that depend on the screen). Mods are not offered there:
+  they need the window's Mods page, which writes `mods.txt`. No fullscreen default for Big Picture mode.
+
 ## Release 0.4.2 (2026-12-01)
 
 - **Contents:** the camera's pace (`bb38b5b`). Smaller shaders, less CPU time a draw, the recording thread, frames overlapped, the

@@ -5,6 +5,8 @@
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
 [![Ko-fi](https://img.shields.io/badge/Ko--fi-support-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/luvabyss)
 
+<a href="https://recomplauncher.com/game/b3-express"><picture><source media="(prefers-color-scheme: dark)" srcset="https://recomplauncher.com/assets/press/launcher/badge-light.svg"><img alt="Get it on RecompLauncher" src="https://recomplauncher.com/assets/press/launcher/badge-dark.svg" height="48"></picture></a>
+
 Bayonetta 3 (v1.2.0) running natively on Windows. The game's code is recompiled on your own PC by [ScarletNX](https://github.com/scarletnx/ScarletNX), a static ARM64 to x86 recompiler, and a renderer on Vulkan draws it. The goal is a smooth 60 FPS and a launcher anyone can use, not higher frame rates.
 
 **No game files are included, and none ever will be.** You need your own legally dumped copy of the game.

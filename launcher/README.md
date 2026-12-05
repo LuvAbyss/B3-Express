@@ -40,6 +40,15 @@ without WebView2 the old window opens instead, with the same logic.
   `code_cache/` by its code, and only blocks that changed are compiled again. If a file can't
   be replaced, the release page opens instead. The old window only links to the release page.
 
+**RecompLauncher.** `recomplauncher.json` (at the repository's root, copied beside `B3-Express.exe` in every package by
+`make-release.py`) lets [RecompLauncher](https://recomplauncher.com) install, set up and start the game with no
+window of ours. Its setup step is `B3-Express.exe --prepare --game=<folder>`: Install's checks, copy and compile,
+printed as `progress <0-1> <text>` lines, a wrong folder as `wrong-input game <reason>`, and `progress 1 Already
+built` when the code was compiled for this package's `VERSION` (`Bayo3_120.built`). Its Play is
+`B3-Express.exe --play`: the game as Play starts it, the player's launch options after ours, its exit code passed
+back. With any argument the starter runs `python.exe` with this program's output and waits; with none, the window as
+before. When `RECOMPLAUNCHER=1` the update check says RecompLauncher keeps it up to date and nothing downloads.
+
 Install needs your own extracted dump, a folder holding `exefs` and `romfs` with the 1.2.0 update applied. It checks
 the version against `game-files.txt` before copying anything, copies the files in, then compiles the game code on
 this PC, about 3 minutes. Your folder stays as it was. The launcher doesn't extract dumps and never needs keys.
