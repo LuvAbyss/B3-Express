@@ -589,12 +589,51 @@ static FILE* rf_open(FsNode* node) {
     slot->used = ++fsp.openclk;
     return f;
 }
+/* Which stage area or cutscene the game loads, for reading a log against play: a read inside a mapped stN_*.pkz or
+   event_*.pkz (PlatinumGames' archive: "pkzl", the entry count at 0x10, 32-byte entries from the offset at 0x14 as
+   name, size, offset, packed size, then the names) logs that entry's name, without its extension, when it isn't the
+   one logged last, so a .dat and its .dtt make one line. Reads of the archives' own tables at start match no entry */
+static void pkz_note(const FsNode* node, u64 rel) {
+    static char last[64];
+    const u8* m = node->map;
+    u64 size = node->size, i, n, table;
+    if (node->fd < 0 || !m || size < 0x20 || memcmp(m, "pkzl", 4)) return;
+    if (!(node->name[0] == 's' && node->name[1] == 't' && node->name[2] && node->name[3] == '_') &&
+        strncmp(node->name, "event_", 6))
+        return;
+    n = (u64)m[0x10] | (u64)m[0x11] << 8 | (u64)m[0x12] << 16 | (u64)m[0x13] << 24;
+    table = (u64)m[0x14] | (u64)m[0x15] << 8 | (u64)m[0x16] << 16 | (u64)m[0x17] << 24;
+    if (n > 4096 || table > size || n * 32 > size - table) return;
+    for (i = 0; i < n; i++) {
+        u64 e[4], name;
+        const char* s;
+        size_t len;
+        memcpy(e, m + table + i * 32, sizeof e);
+        if (rel < e[2] || rel - e[2] >= e[3]) continue;
+        name = table + n * 32 + e[0];
+        if (name >= size) return;
+        s = (const char*)m + name;
+        len = strnlen(s, (size_t)(size - name < sizeof last ? size - name : sizeof last - 1));
+        while (len && s[len - 1] != '.') len--;
+        if (len) len--; /* the name up to its extension's dot */
+        if (!len || len >= sizeof last) return;
+        pm_lock(&fsp.tree.lock);
+        if (strncmp(last, s, len) || last[len]) {
+            memcpy(last, s, len);
+            last[len] = 0;
+            LOG("stage: %s\n", last);
+        }
+        pm_unlock(&fsp.tree.lock);
+        return;
+    }
+}
 /* size bytes of the file at offset rel into dst: 0, or -1 with the part that couldn't be read zeroed */
 static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size) {
     FsNode* node = rf->node;
     i64 got = (i64)size;
     if (!__atomic_exchange_n(&rf->logged, 1, __ATOMIC_RELAXED))
         LOG("RomFS: reading %s (%.1f KB)\n", node->name, (double)node->size / 1024.0);
+    pkz_note(node, rel);
     if (node->fd >= 0) { /* mapped for the whole run, and never changes */
         memcpy(dst, node->map + rel, (size_t)size);
         return 0;

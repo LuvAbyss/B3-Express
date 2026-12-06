@@ -19,6 +19,21 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | Played | the AMD fixes on the RX 6700 XT (2026-11-16) and on an NVIDIA card (2026-11-17). Issue 17's fix by the reporter on Vega (2026-11-24) |
 | Next | 90 FPS step 2 and the mouse camera by hand; the clouds on Vega (issue 17's last report); FSR 3.1: plan below, not started |
 
+## The log names the stage areas and cutscenes loaded (2026-12-05; installed (rollback install-20261205), not committed)
+
+- **Why:** an 80-minute session on 2026-12-05 (88.9 FPS, 1% low 71.4, a 2.4 s freeze at 45.5 min) couldn't be placed
+  in the game: the log had times only, and the player couldn't recall the chapters.
+- **Mechanism:** the game reads stage areas and cutscenes from entries inside `stN_000.pkz` and `event_00N.pkz`,
+  mapped for the whole run. A read inside one now looks the offset up in the archive's own table ("pkzl", entry
+  count at 0x10, 32-byte entries of name, size, offset and packed size) and logs `stage: st9/z9a00` or
+  `stage: event/evb000` when the entry isn't the one logged last, so a `.dat` and its `.dtt` make one line. Movies
+  were already named (`RomFS: reading ev2040.webm`).
+- **Files:** `source/src/nx/hle/filesystem/fs.c` (`pkz_note`).
+- **Measured:** the fight route (`route-remnant9.txt`) in `isolated-cam`, 120 s: 10 stage lines (the title's
+  `stc/zc040` and `stc/zc000`, `st9/z9a00`, `st9/z9a01`, five `event/` cutscenes), exit 0, no crash, frame times as
+  before (median 12 ms, 1% low 66.7 to 71.4 FPS). The test copy's runtime was put back (`f1162087`).
+- **Not done:** which chapter each `zNNNN` area belongs to isn't mapped. Not played by hand.
+
 ## RecompLauncher support (2026-12-05; not committed, not released, not tried in RecompLauncher)
 
 - **Why:** players can install, set up and play B3-Express from [RecompLauncher](https://recomplauncher.com), where it
