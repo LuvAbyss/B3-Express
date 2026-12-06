@@ -4,12 +4,12 @@ import shutil
 import zipfile
 from pathlib import Path
 
-VERSION = '0.4.2'
+VERSION = '0.4.3'
 root = Path.cwd()
 name = f'B3-Express-{VERSION}-windows-x64'
 out = root / 'release' / name
-exe = root / 'diagnostics/release-0.1/Bayo3_120-0.4.2-release.exe'  # built from c92a9a6 (smaller shaders, recording thread, frames overlapped, camera rate): 6922f317's code, which the user played on an RTX 3080, with the commit stamp
-assert hashlib.sha256(exe.read_bytes()).hexdigest().startswith('a9655649')
+exe = root / 'diagnostics/release-0.1/Bayo3_120-0.4.3-release.exe'  # built from 4fffbb6: 0.4.2's runtime (c92a9a6) with the stage names in the log, which 13250e57 installed carries, with the commit stamp
+assert hashlib.sha256(exe.read_bytes()).hexdigest().startswith('fb95b345')
 assert not (root / 'release' / (name + '.zip')).exists(), 'this version is already packaged: raise VERSION'
 if out.exists():
     shutil.rmtree(out)

@@ -10,14 +10,29 @@ Test PC: Ryzen 7 5700X3D with an RTX 3080, except 2026-11-14 to 16 with an RX 67
 (`diagnostics/nvn-phase5-20261030/route-remnant9.txt`) in the isolated copy (`diagnostics/desktop-launch-20261028/isolated`),
 never the user's save. The notes behind each section are in the `diagnostics/*/README.md` it names.
 
-## Now (2026-11-25)
+## Now (2026-12-06)
 
 | | |
 |---|---|
-| Latest release | 0.4.0 (2026-11-25), packaged from `ae50a1f` (runtime `e06153c1`); the user publishes it on GitHub |
-| Installed in `output/` | runtime `eefe3eed` from 2026-11-29 (smaller shaders, less CPU time a draw, the camera at the console's pace, commands on their own thread). Rollback folders `diagnostics/install-2026112*` |
-| Played | the AMD fixes on the RX 6700 XT (2026-11-16) and on an NVIDIA card (2026-11-17). Issue 17's fix by the reporter on Vega (2026-11-24) |
-| Next | 90 FPS step 2 and the mouse camera by hand; the clouds on Vega (issue 17's last report); FSR 3.1: plan below, not started |
+| Latest release | 0.4.3 (2026-12-06), packaged from `4fffbb6` (runtime `fb95b345`); the user publishes it on GitHub |
+| Installed in `output/` | runtime `13250e57` from 2026-12-05: 0.4.3's runtime without the commit stamp. Rollback `diagnostics/install-20261205` |
+| Played | 80 minutes of 0.4.2's runtime on 2026-12-05: 88.9 FPS, 1% low 71.4, a 2.4 s freeze from shaders compiled in play |
+| Next | the stage names against the next session's freezes and dips; RecompLauncher's Developer tab on the package; FSR 3.1: plan below, not started |
+
+## Release 0.4.3 (2026-12-06)
+
+- **Contents:** RecompLauncher support (`97a5c56`, `c3bedb4`, `91e8a90`, `02aefce`, the window fix `d361702`) and the
+  stage names in the log (`4fffbb6`). The game is 0.4.2's otherwise.
+- **Files:** runtime `fb95b345`, built from `4fffbb6` with its commit stamp; zip `8140a8bf`, 84.2 MB, 1,017 files (0.4.2's
+  and `recomplauncher.json`); notes `release/RELEASE-NOTES-0.4.3.md`.
+- **New-player test** on the unzipped package (`test-fresh.py --web`, RTX 3080): Install from an extracted dump in 210 s, no
+  error, next step Play; the game drew 1,800 frames and exited 0.
+- **RecompLauncher's steps** on another unzipped copy, as RecompLauncher runs them: `B3-Express.exe --prepare
+  --game=<dump>` copied and compiled in 211 s, exit 0 (`diagnostics/release-0.1/fresh-0.4.3/recomplauncher-prepare.txt`);
+  `--prepare` again printed `progress 1 Already built` in 0.4 s; `--play --seconds=40` with `RECOMPLAUNCHER=1` ran the game
+  (3 stage lines, shader preparation under way as on a new PC) and exited 0.
+- **Not checked:** inside RecompLauncher itself (Easy Setup, Play, settings, Developer tab), an update from 0.4.2,
+  AMD and Intel.
 
 ## The log names the stage areas and cutscenes loaded (2026-12-05; installed (rollback install-20261205), not committed)
 
