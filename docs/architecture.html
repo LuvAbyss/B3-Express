@@ -1,0 +1,296 @@
+<title>B3-Express Architecture</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wght@500;700;800&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: one reading column; the diagram breaks out wider and scrolls sideways on phones */
+:root {
+  --bg: #f5f6f9; --panel: #ffffff; --fg: #1b1e2b; --muted: #5d6378; --line: #cfd3df;
+  --accent: #b3264a; --accent-soft: #f6e3e8; --cpu: #2f6fb0; --cpu-soft: #e3eef9;
+  --gpu: #b3264a; --gpu-soft: #f6e3e8; --out: #2e8467; --out-soft: #e0f2ea; --pre: #7a5c12; --pre-soft: #f5eddb;
+  --display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", Consolas, "Courier New", monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #12141c; --panel: #1b1e2a; --fg: #e6e8ef; --muted: #9aa0b4; --line: #343a4d;
+  --accent: #f0688a; --accent-soft: #3a1e28; --cpu: #7fb3ea; --cpu-soft: #1a2a3d;
+  --gpu: #f0688a; --gpu-soft: #3a1e28; --out: #6fcfa8; --out-soft: #17322a; --pre: #e0bf6a; --pre-soft: #352c17;
+  color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #12141c; --panel: #1b1e2a; --fg: #e6e8ef; --muted: #9aa0b4; --line: #343a4d;
+  --accent: #f0688a; --accent-soft: #3a1e28; --cpu: #7fb3ea; --cpu-soft: #1a2a3d;
+  --gpu: #f0688a; --gpu-soft: #3a1e28; --out: #6fcfa8; --out-soft: #17322a; --pre: #e0bf6a; --pre-soft: #352c17;
+  color-scheme: dark }
+body { background: var(--bg); color: var(--fg); font: 15px/1.6 var(--body); }
+.wrap { max-width: 1080px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 40px; }
+.prose { max-width: 68ch; }
+h1, h2 { font-family: var(--display); text-wrap: balance; margin: 0; }
+h1 { font-size: clamp(30px, 5vw, 44px); font-weight: 800; letter-spacing: -0.01em; line-height: 1.1; }
+h2 { font-size: 22px; font-weight: 700; margin-bottom: 12px; }
+p { margin: 0 0 10px; }
+.eyebrow { font: 500 12px var(--mono); letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); margin-bottom: 10px; }
+.lede { color: var(--muted); font-size: 17px; max-width: 64ch; margin-top: 12px; }
+code, .mono { font-family: var(--mono); font-size: 0.88em; }
+code { background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+.legend { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 13px; color: var(--muted); margin-bottom: 12px; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; display: inline-block; }
+.diagram { overflow-x: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 12px; }
+.diagram svg { display: block; min-width: 900px; width: 100%; height: auto; }
+svg text { font-family: var(--body); fill: var(--fg); }
+svg .t { font: 600 14px var(--body); }
+svg .s { font-size: 12px; fill: var(--muted); }
+svg .m { font: 11.5px var(--mono); fill: var(--muted); }
+svg .band { font: 500 11px var(--mono); letter-spacing: 0.08em; fill: var(--muted); }
+svg .lbl { font: 500 11px var(--mono); fill: var(--fg); }
+svg .lblbg { fill: var(--panel); }
+svg .arrow { stroke: var(--muted); stroke-width: 1.6; fill: none; marker-end: url(#ah); }
+svg .ahead { fill: var(--muted); }
+svg .frame { fill: none; stroke: var(--line); stroke-width: 1.5; stroke-dasharray: 6 5; }
+svg .pre { fill: var(--pre-soft); stroke: var(--pre); stroke-width: 1.5; }
+svg .cpu { fill: var(--cpu-soft); stroke: var(--cpu); stroke-width: 1.5; }
+svg .gpu { fill: var(--gpu-soft); stroke: var(--gpu); stroke-width: 1.5; }
+svg .out { fill: var(--out-soft); stroke: var(--out); stroke-width: 1.5; }
+ol.steps { margin: 0; padding-left: 1.4em; display: grid; gap: 8px; max-width: 72ch; }
+ol.steps li::marker { font-family: var(--mono); color: var(--accent); }
+.tbl { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; min-width: 620px; font-size: 14px; }
+th, td { text-align: left; vertical-align: top; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+th { font: 500 12px var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+td:first-child { white-space: nowrap; font-family: var(--mono); font-size: 13px; }
+.grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 24px; }
+.grid2 > div { min-width: 0; }
+ul.plain { margin: 0; padding-left: 1.1em; display: grid; gap: 6px; }
+.note { font-size: 13px; color: var(--muted); border-top: 1px solid var(--line); padding-top: 16px; }
+</style>
+
+<div class="wrap">
+  <header>
+    <div class="eyebrow">Bayonetta 3 v1.2.0 · Windows · Vulkan 1.3</div>
+    <h1>B3-Express architecture</h1>
+    <p class="lede">The game's ARM64 code is recompiled once on the player's PC into a native x86-64 DLL. A runtime built on ScarletNX then stands in for the Switch: its kernel, its services and its GPU, drawn with Vulkan. A Python launcher drives all of it.</p>
+  </header>
+
+  <section>
+    <h2>The whole system</h2>
+    <div class="legend">
+      <span><i style="border-color:var(--pre);background:var(--pre-soft)"></i>Before play</span>
+      <span><i style="border-color:var(--cpu);background:var(--cpu-soft)"></i>CPU and OS</span>
+      <span><i style="border-color:var(--gpu);background:var(--gpu-soft)"></i>Graphics</span>
+      <span><i style="border-color:var(--out);background:var(--out-soft)"></i>Frame out</span>
+    </div>
+    <div class="diagram">
+      <svg viewBox="0 0 1000 770" role="img" aria-label="Architecture diagram: the launcher prepares the game folder, then the runtime runs game code, kernel and services, the NVN hook, render and GPU threads, the Vulkan renderer and frame pacing.">
+        <defs>
+          <marker id="ah" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path class="ahead" d="M0,0 L10,5 L0,10 z"/>
+          </marker>
+        </defs>
+
+        <text class="band" x="20" y="24">BEFORE PLAY · LAUNCHER</text>
+        <rect class="pre" x="20" y="38" width="200" height="104" rx="8"/>
+        <text class="t" x="34" y="62">Your extracted dump</text>
+        <text class="s" x="34" y="84">exefs + romfs, v1.2.0</text>
+        <text class="s" x="34" y="102">checked against game-files.txt</text>
+        <text class="s" x="34" y="120">no keys, no extractor</text>
+
+        <rect class="pre" x="260" y="38" width="220" height="104" rx="8"/>
+        <text class="t" x="274" y="62">Launcher</text>
+        <text class="m" x="274" y="84">B3-Express.exe → Python</text>
+        <text class="s" x="274" y="102">ui/index.html in WebView2</text>
+        <text class="m" x="274" y="120">web_launcher.py</text>
+        <text class="m" x="274" y="136">bayonetta_launcher.py</text>
+
+        <rect class="pre" x="520" y="38" width="220" height="104" rx="8"/>
+        <text class="t" x="534" y="62">ScarletNX driver</text>
+        <text class="s" x="534" y="84">copy files, recompile code</text>
+        <text class="m" x="534" y="102">codegen.c → LLVM → x86-64</text>
+        <text class="s" x="534" y="120">code_cache/ keeps each block</text>
+        <text class="s" x="534" y="136">mods' .ips/cheats compiled in</text>
+
+        <rect class="pre" x="780" y="38" width="200" height="104" rx="8"/>
+        <text class="t" x="794" y="62">Game folder</text>
+        <text class="m" x="794" y="84">Bayo3_120.exe</text>
+        <text class="m" x="794" y="102">Bayo3_120_code.dll</text>
+        <text class="m" x="794" y="120">Bayo3_120_data/</text>
+        <text class="s" x="794" y="136">romfs, mods, saves, ini</text>
+
+        <path class="arrow" d="M220,90 H258"/>
+        <path class="arrow" d="M480,90 H518"/>
+        <path class="arrow" d="M740,90 H778"/>
+        <path class="arrow" d="M880,142 V186"/>
+        <rect class="lblbg" x="888" y="155" width="38" height="16"/>
+        <text class="lbl" x="892" y="167">Play</text>
+
+        <rect class="frame" x="10" y="190" width="980" height="570" rx="12"/>
+        <text class="band" x="26" y="212">AT PLAY TIME · ONE PROCESS, Bayo3_120.exe</text>
+
+        <!-- column 1: CPU and OS -->
+        <text class="band" x="40" y="240">CPU AND OS</text>
+        <rect class="cpu" x="40" y="250" width="280" height="86" rx="8"/>
+        <text class="t" x="54" y="274">Game code</text>
+        <text class="s" x="54" y="294">recompiled ARM64, in _code.dll</text>
+        <text class="s" x="54" y="312">guest thread = host thread + CPU state</text>
+        <text class="s" x="54" y="328">4 guest cores, priority scheduling</text>
+
+        <rect class="cpu" x="40" y="370" width="280" height="86" rx="8"/>
+        <text class="t" x="54" y="394">Kernel</text>
+        <text class="m" x="54" y="414">hle/kernel · hle/svc · memory</text>
+        <text class="s" x="54" y="432">threads, sync, handles, guest memory</text>
+        <text class="s" x="54" y="448">IPC → SwIPC-generated dispatchers</text>
+
+        <rect class="cpu" x="40" y="490" width="280" height="104" rx="8"/>
+        <text class="t" x="54" y="514">Services</text>
+        <text class="m" x="54" y="534">hle/services · hle/filesystem</text>
+        <text class="s" x="54" y="552">fs · hid · vi · nvdrv · audio · time</text>
+        <text class="s" x="54" y="570">romfs with mods layered on top</text>
+        <text class="s" x="54" y="586">hwopus via FFmpeg</text>
+
+        <rect class="cpu" x="40" y="628" width="280" height="104" rx="8"/>
+        <text class="t" x="54" y="652">Platform</text>
+        <text class="m" x="54" y="672">runtime/platform</text>
+        <text class="s" x="54" y="690">SDL3 window, gamepad, keyboard</text>
+        <text class="s" x="54" y="706">and mouse, audio out</text>
+        <text class="s" x="54" y="722">logs, crash reports, screenshots</text>
+
+        <path class="arrow" d="M180,336 V368"/>
+        <rect class="lblbg" x="188" y="344" width="96" height="16"/>
+        <text class="lbl" x="192" y="356">SVC (RtAPI)</text>
+        <path class="arrow" d="M180,456 V488"/>
+        <path class="arrow" d="M180,628 V596"/>
+        <rect class="lblbg" x="188" y="604" width="62" height="16"/>
+        <text class="lbl" x="192" y="616">input</text>
+
+        <!-- column 2: graphics -->
+        <text class="band" x="360" y="240">GRAPHICS</text>
+        <rect class="gpu" x="360" y="250" width="280" height="86" rx="8"/>
+        <text class="t" x="374" y="274">NVN hook</text>
+        <text class="m" x="374" y="294">hle/nvn</text>
+        <text class="s" x="374" y="312">the game's NVN calls are routed;</text>
+        <text class="s" x="374" y="328">command lists recorded on the host</text>
+
+        <rect class="gpu" x="360" y="370" width="280" height="86" rx="8"/>
+        <text class="t" x="374" y="394">Render thread</text>
+        <text class="s" x="374" y="414">replays each submit's lists</text>
+        <text class="s" x="374" y="432">game's draw thread goes on</text>
+        <text class="s" x="374" y="448">picture at most one frame behind</text>
+
+        <rect class="gpu" x="360" y="490" width="280" height="104" rx="8"/>
+        <text class="t" x="374" y="514">GPU thread</text>
+        <text class="m" x="374" y="534">gpu/gpu.c · gpu/maxwell</text>
+        <text class="s" x="374" y="552">GPFIFO, 3D, compute, 2D, DMA</text>
+        <text class="s" x="374" y="570">MME macros, syncpoints, fences</text>
+        <text class="s" x="374" y="586">channels park on waits</text>
+
+        <rect class="gpu" x="360" y="628" width="280" height="104" rx="8"/>
+        <text class="t" x="374" y="652">Vulkan renderer</text>
+        <text class="m" x="374" y="672">gpu/vk · gpu/shader</text>
+        <text class="s" x="374" y="690">Maxwell shaders → SPIR-V, pipelines</text>
+        <text class="s" x="374" y="706">textures, ASTC/BC, compute queue</text>
+        <text class="s" x="374" y="722">FSR 1, dither, button-prompt art</text>
+
+        <path class="arrow" d="M320,293 H358"/>
+        <rect class="lblbg" x="322" y="268" width="34" height="16"/>
+        <text class="lbl" x="324" y="280">NVN</text>
+        <path class="arrow" d="M500,336 V368"/>
+        <path class="arrow" d="M500,456 V488"/>
+        <path class="arrow" d="M320,542 H358"/>
+        <rect class="lblbg" x="318" y="517" width="44" height="16"/>
+        <text class="lbl" x="319" y="529">GPFIFO</text>
+        <path class="arrow" d="M500,594 V626"/>
+
+        <!-- column 3: frame out -->
+        <text class="band" x="680" y="240">FRAME OUT</text>
+        <rect class="out" x="680" y="250" width="280" height="86" rx="8"/>
+        <text class="t" x="694" y="274">Clock and pacing</text>
+        <text class="m" x="694" y="294">hle/scene60.c · runtime/present.c</text>
+        <text class="s" x="694" y="312">game step floor = 60 / frame_rate</text>
+        <text class="s" x="694" y="328">present slot for 60 to 120 FPS</text>
+
+        <rect class="out" x="680" y="370" width="280" height="86" rx="8"/>
+        <text class="t" x="694" y="394">vi present</text>
+        <text class="m" x="694" y="414">hle/services/vi.c</text>
+        <text class="s" x="694" y="432">waits the frame's fences, then</text>
+        <text class="s" x="694" y="448">queues the present after its jobs</text>
+
+        <rect class="out" x="680" y="490" width="280" height="104" rx="8"/>
+        <text class="t" x="694" y="514">Swapchain and window</text>
+        <text class="s" x="694" y="534">vi's crop of the render target</text>
+        <text class="s" x="694" y="552">windowed or fullscreen, SDL3</text>
+        <text class="s" x="694" y="570">pipeline cache saved every ~5 s</text>
+        <text class="s" x="694" y="586">and at exit</text>
+
+        <rect class="out" x="680" y="628" width="280" height="104" rx="8"/>
+        <text class="t" x="694" y="652">Video</text>
+        <text class="m" x="694" y="672">gpu/video</text>
+        <text class="s" x="694" y="690">host1x channels, NVDEC through</text>
+        <text class="s" x="694" y="706">FFmpeg, VIC composes surfaces</text>
+        <text class="s" x="694" y="722">for the game's movies</text>
+
+        <path class="arrow" d="M820,336 V368"/>
+        <path class="arrow" d="M820,456 V488"/>
+        <path class="arrow" d="M640,680 H660 V560 H678"/>
+      </svg>
+    </div>
+  </section>
+
+  <section class="prose">
+    <h2>One frame, start to finish</h2>
+    <ol class="steps">
+      <li>The game's code runs natively from <code>Bayo3_120_code.dll</code>. Each guest thread is a host thread that owns one of four guest cores while it runs.</li>
+      <li>System calls go through <code>RtAPI</code> to <code>hle/svc</code>. IPC requests reach service objects whose dispatchers are generated from <code>.swipc</code> files.</li>
+      <li>The draw thread records an NVN command list. The NVN hook keeps a host copy of every command and its data.</li>
+      <li>At submit, the render thread replays those lists into Vulkan while the game's draw thread starts the next frame.</li>
+      <li>The GPU thread runs the GPFIFO submissions from <code>nvdrv</code> in order, after the replay queued before them, so the fences the game waits on still come after the work.</li>
+      <li>Maxwell shaders are translated to SPIR-V on first use and kept in the pipeline cache. The launcher's Prepare step builds them ahead of play.</li>
+      <li><code>vi</code> waits for the frame's fences, the pacer holds the present to its slot (11.1 ms at 90 FPS), and the picture reaches the swapchain.</li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>Where the code lives</h2>
+    <div class="tbl">
+      <table>
+        <thead><tr><th>Path</th><th>What it owns</th></tr></thead>
+        <tbody>
+          <tr><td>launcher/</td><td>Install, compile, shader preparation, graphics and control settings, mods and cheats, save backups, bug reports, self-update. <code>exe/b3express.c</code> starts the bundled Python.</td></tr>
+          <tr><td>source/src/common/</td><td>The shared ARM64 recompiler: instruction semantics (<code>a64_templates.inc</code>), function discovery (<code>codegen.c</code>), the LLVM backend and its own ELF/COFF linker, the CPU ABI (<code>cpu.h</code>, <code>SNX_ABI</code>).</td></tr>
+          <tr><td>source/src/nx/runtime/</td><td>Startup, the <code>.ini</code>, guest clock, present pacing, crash handling; <code>driver/</code> is the extract and recompile CLI.</td></tr>
+          <tr><td>source/src/nx/loader/</td><td>NSO/NRO loading, symbols, relocations, building the game module.</td></tr>
+          <tr><td>source/src/nx/hle/</td><td>Kernel, SVCs, IPC, services, guest filesystem, the NVN hook, the 60/90 FPS clock floor.</td></tr>
+          <tr><td>source/src/nx/gpu/</td><td>GPFIFO and Maxwell engines, shader translation, the Vulkan renderer, video decode.</td></tr>
+          <tr><td>source/tests/</td><td>CTest suites: IPC generator, LLVM differential tests, present pacing, filesystem, and more.</td></tr>
+          <tr><td>diagnostics/</td><td>One folder per measurement with its README. Logs and captures stay on this PC.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="grid2">
+    <div>
+      <h2>What B3-Express adds to ScarletNX</h2>
+      <ul class="plain">
+        <li>The launcher and the one-button Install, Prepare, Play flow</li>
+        <li>NVN command lists and the render thread</li>
+        <li>90 FPS: clock floor, vi rate and present slot</li>
+        <li>Mods (romfs layering, IPS and pchtxt patches) and Atmosphère cheats</li>
+        <li>Keyboard and mouse, prompts that follow the button map</li>
+        <li>Detail options and widescreen ported from Witch Time</li>
+        <li>Compile cache (<code>code_cache/</code>), pipeline cache saves, AMD fixes</li>
+      </ul>
+    </div>
+    <div>
+      <h2>Fixed boundaries</h2>
+      <ul class="plain">
+        <li>No game files in the repo or releases; players bring an extracted dump</li>
+        <li>Game code is rebuilt only when the recompiler or the CPU ABI changes; a bumped <code>SNX_ABI</code> refuses old modules</li>
+        <li>Turning code patches or cheats on or off recompiles only the blocks they touch</li>
+        <li>The installed game files are never modified; mods live in <code>Bayo3_120_data/mods/</code></li>
+      </ul>
+    </div>
+  </section>
+
+  <p class="note">Built from <span class="mono">source/docs/ARCHITECTURE.md</span>, <span class="mono">source/CLAUDE.md</span>, <span class="mono">launcher/README.md</span> and <span class="mono">docs/STATUS.md</span> as of release 0.3.6 (2026-11-19).</p>
+</div>

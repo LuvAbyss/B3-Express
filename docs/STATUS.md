@@ -15,9 +15,212 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | | |
 |---|---|
 | Latest release | 0.4.3 (2026-12-06), packaged from `4fffbb6` (runtime `fb95b345`); the user publishes it on GitHub |
-| Installed in `output/` | runtime `13250e57` from 2026-12-05: 0.4.3's runtime without the commit stamp. Rollback `diagnostics/install-20261205` |
+| Installed in `output/` | runtime `565a2de3` from 2026-12-20: 0.4.3 plus FSR 3.1 and DLSS upscaling, Reflex, Frame Warp and frame generation (not committed), game code `fec4540c`, NVIDIA's DLLs beside it. Set to `upscaler=1`, `upscaler_mode=0`, the rest off. The unsigned `MFGUnlocker.dll` (`ae31d1d4`) is there too, on the user's request, for frame generation on the RTX 3080 (`frame_generation=0` until switched on). Rollback `diagnostics/install-20261220b` |
 | Played | 80 minutes of 0.4.2's runtime on 2026-12-05: 88.9 FPS, 1% low 71.4, a 2.4 s freeze from shaders compiled in play |
-| Next | the stage names against the next session's freezes and dips; RecompLauncher's Developer tab on the package; FSR 3.1: plan below, not started |
+| Next | the stage names against the next session's freezes and dips; RecompLauncher's Developer tab on the package; FSR 3.1: anti-aliasing with objects' motion and sharpening installed, to play by hand; upscaling with FSR 3.1 and DLSS, NVIDIA Reflex and Frame Warp installed, to play by hand; frame generation on the RTX 3080 installed with the unlocker, to play by hand |
+
+## NVIDIA Reflex and Frame Warp (installed 2026-12-20, not committed)
+
+- **What:** `reflex=1` shortens the time from a frame's start to the display. `frame_warp=1` (Reflex 2 Frame Warp) turns each finished
+  picture by what the mouse moved since the game read it, before the HUD goes over it. Both are off unless set. The launcher's
+  Graphics page has a switch for each.
+- **They need:** Reflex a GeForce 900 or newer, no library. Frame Warp an RTX card, `upscaler` 1 or 2, and the player's own
+  `nvngx_latewarp.dll` beside `Bayo3_120.exe`. Nothing of NVIDIA's is in the repository or a release. Without them the log says why
+  and the game runs as before.
+- **Mechanism, Reflex** (`gpu/vk/reflex.c`, after VODKA):
+  - `VK_NV_low_latency2`: the driver holds the game's thread where it takes its next buffer, after our own pacing. Markers tell the
+    driver where each frame's simulation, submits and present are; the frame's number travels with its buffer (`vi.c`).
+  - Finished frames waited up to a whole period for their slot on the display after every late one, and gave that back over seconds.
+    With Reflex the wait is measured over 30 frames and the game starts that much later at once, less 2 ms (`pt_hold`).
+  - The mouse and pads are read every 4 ms, not 60 times a second. The mouse as a stick (menus, other cameras) and the wheel keep
+    their 60 Hz steps.
+- **Mechanism, Frame Warp** (`gpu/vk/framewarp.c`): NGX feature 15, called directly as VODKA does. `hle/mouse_look.c` keeps the sum
+  of the mouse's steps with each camera the game uploads, so the renderer knows exactly which part of the mouse a picture lacks. The
+  picture gets a margin of mirrored edges first, else the library repeats a strip at the side with a seam. `gpu/vk/ngx.c` is
+  DLSS's start of NGX, now shared.
+- **Files:** `gpu/vk/{reflex,framewarp,ngx}.c/.h` (new), `dlss.c`, `device.c`, `cmd.c`, `renderer.c`, `nvn_res.c` (`rp_up_warp`),
+  `gpu/renderer.h`, `hle/services/vi.c`, `hle/{mouse_look,scene_jitter}.c`, `runtime/{main,present,options}.c`, `backend/sdl3.c`, the
+  launcher, three tests, `source/docs/CREDITS.md`. Tools and runs: `diagnostics/nvidia-20261220/`.
+- **Measured** (RTX 3080, driver 621.47, windowed, ch3's `p180_kaminarimonArea`), from a frame's start to the display by
+  `vkWaitForPresentKHR` (`SNX_REFLEX_STATS=1`):
+  - The card at its limit (`resolution=4`, 120 FPS asked): 41.0 ms without, 23.1 with; p99 of the frame times 28.8 and 20.3 ms. The
+    median frame time reads 9.8 without and 16.0 with, because frames without came in uneven pairs; the rate was the same, about 61 FPS.
+  - 60 FPS with room to spare: 21.6 ms without, 17.4 with, means of six blocks of 600 frames that vary from 13 to 30. One run each.
+  - The foretold turn against the one the game's camera made: 0.0090 radians a frame for both, yaw and pitch. The game is one frame
+    ahead, so a picture lacks one to three frames of the mouse. At the pitch's limit nothing is added.
+  - Frame Warp's GPU time at 3840x2160: about 0.1 ms, within the runs' noise.
+  - The validation layer reports the same five kinds as before. Saves unchanged in every run. `ctest`: 13 of 141 fail, all of which
+    failed before; `vi_service` links again and passes. `test_launcher.py` passes.
+- **Limits:** Frame Warp follows the mouse camera only, not a controller's stick. It makes the turn about the eye alone, as VODKA does,
+  while the play camera swings around Bayonetta: during a turn she and things near her sit some pixels ahead of where the next
+  frame has them. A turn is cut at 1.9 degrees.
+- **Not checked:** play by hand, above all the feel of the mouse and the keys with the faster reading, fullscreen, changing the window's
+  size with either on, a real mouse with Frame Warp (runs used a test motion), RTX 20, 40 and 50 cards.
+
+## NVIDIA frame generation (installed 2026-12-20, not committed)
+
+- **What:** `frame_generation` 1 to 5 shows 2 to 6 frames for each of the game's: DLSS makes the ones between. 0, off, is the default. The
+  launcher's Graphics page has it. It turns Reflex on, which NVIDIA requires.
+- **It needs:** `upscaler` 1 or 2, the window in front, and beside `Bayo3_120.exe` the player's own `sl.interposer.dll`, `sl.common.dll`,
+  `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, `NvLowLatencyVk.dll` (Streamline 2.14) and `nvngx_dlssg.dll`. NVIDIA allows 2x on RTX 40
+  and more on RTX 50. Without any of it the log says why and the game runs as before.
+- **RTX 20 and 30:** NVIDIA refuses these. The runtime loads `MFGUnlocker.dll` when it lies beside the exe. That file is third-party and
+  unsigned, and changes NVIDIA's library in memory. It was tried here in the test copy only, at the user's word. It is never part of the
+  repository or a release, nor is anything of NVIDIA's.
+- **Mechanism** (`gpu/vk/framegen.c`): Streamline takes the Vulkan loader's place (`Renderer.library`, set before the window), so it makes
+  the device and the swapchain and presents. Each frame it gets the depth, the motion vectors, the camera's matrices (`vk_framegen_scene`), and
+  the picture without the HUD (`vk_framegen_hudless`). A frame that lacks any of these, as in loads and most menus, shows without generated
+  ones. Reflex's sleep and markers go through Streamline then. Frame Warp runs before it.
+- **3x and more fell back to 2x, fixed:** when the window goes to the display directly, Streamline leaves the spacing of the made frames to
+  the card (flip metering) and gives all of one batch the same output image. On Vulkan it does so by `VK_NV_present_metering`, which the
+  driver lists for the RTX 3080 too. The unlocker allows a shared image only while it sees NVAPI's `SetFlipConfig` (its
+  `ampere_backend.cpp`, `ampere_flip_metering.h`), which the Vulkan path never calls. It refuses the frames and after five stays at 2x. With the
+  unlocker loaded, Streamline's list of the card's extensions now comes without that one (`hide_metering`), so it spaces the
+  frames itself with an image each. The unlocker's own setting, `Rtx30FlipMetering=0`, covers NVAPI only and changes nothing here.
+- **Files:** `gpu/vk/framegen.c/.h` (new), `reflex.c/.h`, `device.c`, `renderer.c`, `fsr3.c`, `nvn_res.c`, `gpu/renderer.h`,
+  `runtime/options.c/.h`, `backend/sdl3.c`, `CMakeLists.txt`, the launcher, `source/docs/CREDITS.md`. Probe and runs:
+  `diagnostics/nvidia-20261220/`.
+- **Measured** (RTX 3080, driver 621.47, 1280x720 window, DLSS):
+  - Shown per 600 frames of the game at 60 FPS: 1200 at 2x, 1800 at 3x, 2400 at 4x, 3600 at 6x. Loads and menus show fewer. At 90 FPS with
+    Frame Warp, 2x gave 1176 to 1188. 5x was not run.
+  - The game's own frames keep their pace: median 16.75 ms, p99 about 18.
+  - The shared image, in the standalone probe at 4x with its window on top: 5 of 10 runs failed without the fix, 0 of 10 with it. In the game
+    the fixed build ran 3x, 4x and 6x to the title and 4x in ch3 with no refused frame, but the old build did not fail at that hour either.
+  - Generated frames alone, in ch3 at 2x: the scene, Bayonetta and the HUD are clean, in a turning camera and in an attack.
+  - The window from 1280x720 to 1600x900 and back at 4x: no error, and generation goes on.
+  - Streamline adds about 5.5 s to the start. Saves unchanged in every run. `ctest`: 13 of 141 fail, as before. `test_launcher.py` passes.
+- **Not checked:** play by hand, the real window in front (runs used a test build that answers Streamline's focus question with yes), the
+  picture of made frames at 3x and more, the cost in latency, fullscreen, RTX 40 and 50, more than one screen.
+- **Known ahead:** 70% of the draws with bones have no motion of their own yet (step 2 below), which made frames can show on characters.
+
+**In the launcher:** under the setting, a line says which of NVIDIA's files are missing in the game folder, that the upscaler is off,
+or that the files are there, and an unlocker if there is one (`framegen_files` in `launcher/bayonetta_launcher.py`,
+`framegenNote` in `ui/index.html`). It does not look at the graphics card.
+
+## Upscaling with FSR 3.1 and DLSS (installed 2026-12-20, not committed)
+
+- **What:** the 3D scene is drawn smaller than the window and FSR 3.1 or DLSS makes the window's size of it. `fsr3` is gone; in its
+  place `upscaler` (0 off, 1 FSR 3.1, 2 DLSS) and `upscaler_mode` (0 native, 1 quality 1.5x, the default, 2 balanced 1.7x,
+  3 performance 2x, 4 ultra performance 3x). `fsr3=1` was `upscaler=1`, `upscaler_mode=0`: an install has to change the ini. `fsr`
+  (FSR 1) does nothing while an upscaler is on. The launcher's Graphics page has both settings.
+- **DLSS needs** an RTX card and the player's own `nvngx_dlss.dll` beside `Bayo3_120.exe`. Nothing of NVIDIA's is in the repository or a
+  release. Without them, or when a call fails, the log says why and FSR 3.1 runs on the same inputs.
+- **Mechanism:**
+  - The output is always the window's size at `resolution`, whatever the game's resolution step. Two images stand in for the game's
+    (`rp_up_read`, `rp_up_draw` in `nvn_res.c`): the result where the tonemap reads the scene, and a full-size target for the
+    tonemap. The bloom reads the result made as small as the scene.
+  - The jitter takes 8 x ratio^2 steps, and textures get a finer mip level by log2(ratio).
+  - DLSS goes through the NGX runtime the display driver installs (`gpu/vk/dlss.c`). NGX starts with the program (2.3 s). One DLSS
+    feature takes the game's resolution steps; a step out of the mode's range gets one of its own (13 to 37 ms, once).
+- **Files:** `gpu/vk/dlss.c/.h` (new), `fsr3.c/.h`, `nvn_res.c`, `device.c`, `renderer.c`, `options.c/.h`, `hle/scene_jitter.c/.h`,
+  `hle/bone_slots.c`, `CMakeLists.txt`, the launcher, `source/docs/CREDITS.md`.
+- **Measured** (RTX 3080, ch3's `p180_kaminarimonArea`, headless):
+  - Picture at 2560x1440: thin window bars that are dashes without an upscaler are whole lines from 1152x653 with both. DLSS is
+    the cleaner of the two on hair. The jitter's sign was checked by turning it round: the picture falls apart.
+  - GPU time at 3840x2160, 60 FPS: off 9.1 ms; FSR 3.1 quality 10.0, performance 9.4; DLSS 310.9.16 quality 10.7, performance 12.0.
+    FSR 3.1 native took 11.7 before the tonemap fix below. So on this card upscaling buys a better picture, not a higher frame rate: most of
+    the GPU's time here doesn't depend on the scene's size.
+  - The validation layer reports the same five kinds as before. Saves unchanged in every run, no device lost. `ctest`: the same 14
+    of 141 fail as before.
+- **Found on the way:** the first build left the tonemap's target small, so the result was shrunk and stretched again. The game sets four
+  colour targets with three empty, and the check wanted one.
+- **Not done:** Linux has no DLSS. With DLSS the unused FSR images still take video memory (up to 170 MB at 1440p).
+- **Not checked:** play by hand, fights, cutscenes, the shop, AMD and Intel cards, weaker cards (where the smaller scene should save
+  more), other versions of the DLL, aspect ratios other than 16:9 with an upscaler.
+
+## FSR 3.1 in the launcher (2026-12-20; not committed; its switch replaced by the two settings above)
+
+- **What:** the Graphics page has "FSR 3.1 anti-aliasing" (experimental, off unless set) and "FSR sharpening" (`fsr_sharpness` 0, 0.2,
+  1 or 2; a value set by hand is shown and kept). The launcher runs from the repository here, so it shows them from its next start.
+- **Files:** `launcher/bayonetta_launcher.py` (`FLAGS`, `SHARPNESS`, `options_read`, `options_apply`), `ui/index.html`, `test_launcher.py`,
+  `README.md`.
+- **Checked:** `test_launcher.py` passes. On a copy of the installed ini, saving with nothing changed changes nothing, and changing
+  the two changes their two lines only. The page drawn by headless Edge with those settings.
+- **Not done:** the old window (PCs without WebView2) has neither setting. Not checked: a click through in the real window.
+
+## FSR 3.1, step 3: sharpening (installed 2026-12-20, not committed)
+
+- **Why:** FSR 3.1's result was softer than the picture without it, moving or still: 13 against 19 in the detail measure below.
+- **Installed** 2026-12-20 with steps 1 and 2 at the user's request: runtime `104bb6b3`, game code `fec4540c`, `fsr3=1` in the ini.
+  Rollback in `diagnostics/install-20261220/`. Not played by hand yet.
+- **Use:** part of `fsr3=1`. `fsr_sharpness` in `Bayo3_120.ini`, FSR 1's setting, now sets both: 0 the sharpest, 2 the
+  softest, default 0.2. It can change while the game runs.
+- **Mechanism:** AMD's RCAS as one more compute pass after FSR's last (`fsr3_sharpen.comp`), on the HDR colour brought into 0 to 1
+  and back. It writes into the older of the two history images, which nothing reads by then, so it takes no more video
+  memory. The history FSR reads next frame stays unsharpened. With `fsr` above 1 the pass is left out: FSR 1 sharpens after it.
+- **Files:** `shaders/fsr3/fsr3_sharpen.comp` (new), `fsr3.c/.h`, `fsr3_spv.h`, `nvn_res.c`, `options.c`, `build-fsr3-shader.py`.
+- **Measured** (RTX 3080, headless, ch3's `p180_kaminarimonArea`, 1440x816):
+  - Detail (mean Laplacian) of upper body, legs and road: without FSR 19.1, 22.7, 10.5; `fsr_sharpness` 0.2: 17.4, 18.1, 14.7;
+    2: 13.5, 14.0, 9.7. Part of the first is jagged edges. No halos in the pictures looked at.
+  - Film grain off, picture to picture change of the road: +37% at 0.2 for +36% detail, so no shimmer beyond the detail.
+  - GPU 7.6 ms with FSR 3.1 and sharpening, 7.2 without FSR; sharpening alone is too small to tell from the noise.
+  - With `fsr=1.5` and `resolution=2` both run. The validation layer reports nothing new. ctest: the same 14 fail as before.
+- **Not done:** the quality modes. The launcher's setting came after, above. Not checked: by eye in motion, AMD and Intel cards.
+
+## FSR 3.1, step 2: objects' own motion (installed 2026-12-20, not committed)
+
+- **Why:** with step 1 everything had the camera's motion, so what moves by itself (the player most of all) broke up:
+  trim, belt and hood turned to mush while she attacked, and blurred while the camera turned.
+- **Use:** part of `fsr3=1`. One more point in `launcher/code-insnhooks.txt` (`8d1cd44`), so the game's code compiles again
+  once. Without it the hook never runs and step 1's picture is what you get.
+- **Mechanism:** four parts.
+  - `hle/bone_slots.c` hooks the game's bone writer and notes which slot of the ring each mesh part wrote before this one.
+    The old slot still holds last frame's bones, so nothing is copied per frame except what is drawn.
+  - `gpu/vk/prevpos.c` rewrites a vertex stage's SPIR-V: its one function is doubled, the double reads last frame's
+    camera and bones, and its position goes out beside the real one. 1,643 of the 2,426 vertex stages of the test run
+    have bones; all were rewritten, all pass `spirv-val`.
+  - `nvn_res.c` (`rp_mover_note`) notes each draw that writes the scene's depth with changed bones, and `rp_movers` draws
+    them again over the camera's vectors, depth test at EQUAL. Positions are Invariant, so every pixel matches.
+  - Pipelines for that are made on the pipeline workers; until one is ready its mesh has the camera's motion.
+- **Files:** `hle/bone_slots.c/.h`, `gpu/vk/prevpos.c/.h`, `shaders/fsr3/fsr3_object.frag`, `tests/prevpos.c` (new); `nvn_res.c`,
+  `fsr3.c/.h`, `fsr3_spv.h`, `pipeline.c` and `vk.h` (a pipeline's own layout), `main.c`, `build-fsr3-shader.py`,
+  `launcher/code-insnhooks.txt`.
+- **Measured** (RTX 3080, headless, ch3's `p180_kaminarimonArea`):
+  - Right vectors: frames moved back by them fit the one before best with no further shift, for head, torso and legs in
+    each of 3 frames (steps of 0.25 px). The vectors cover the whole character, hair and wings, and nothing else.
+  - Attacks with the camera turning fast: trim, belt and weapon stay whole, where step 1 broke them up.
+    No streaks or smears in the pictures looked at. Turning slowly, the upper body keeps as much detail as standing still
+    (12.5 against 12.8; step 1 11.9).
+  - About 40 draws a frame are drawn again. GPU +0.3 ms at 1440x816, about +0.5 ms at 2880x1632 (noisy: something else
+    used the card that day).
+  - The Vulkan validation layer (in the SDK in `C:\VulkanSDK`) reports the same five messages with and without FSR, all from
+    older code. ctest: the same 14 fail as before, the new `prevpos` passes. The user's saves unchanged in every run.
+- **Known limit:** the picture is softer than without FSR, moving or not. AMD's upscaler expects its sharpening pass after it.
+  Fixed by step 3, above.
+- **Not done:** objects that move without bones (the game writes their records elsewhere), tessellated and indirect draws:
+  all keep the camera's motion. Sharpening, the quality modes, the launcher's setting. Not checked: enemies, cutscenes, the
+  shop, AMD and Intel cards, play by hand.
+
+## FSR 3.1 as anti-aliasing, step 1 (installed 2026-12-20, not committed)
+
+- **Why:** the port had no temporal anti-aliasing: edges and fine detail crawl at any resolution. First step of the plan
+  below ("FSR 3.1: what it needs"): the scene at its own size, with the camera's motion only.
+- **Use:** `fsr3=1` in `Bayo3_120.ini`, default 0, read at start. It needs the game module compiled with the two new points
+  in `launcher/code-insnhooks.txt` (`8cbe440`, `8cbe91c`): the launcher compiles again when that file changes. Not in
+  the launcher's settings yet.
+- **Mechanism:** `hle/scene_jitter.c` shifts the scene camera by a Halton(2,3) step of 8 as the game uploads it, and puts
+  it back. `nvn_res.c` (`rp_fsr3_draw`) notes the depth and camera of the scene's draws, and at the first draw of a
+  stage that reads the finished scene (Witch Time's hashes: 4 tonemaps, 2 bloom steps) runs FSR on the HDR colour, in
+  place: bloom, tonemap, grain and the HUD follow as before. `gpu/vk/fsr3.c` is AMD's host code in C; its images are
+  made at the largest scene size, so the game's resolution steps keep the history.
+- **Files:** `gpu/vk/fsr3.c/.h`, `fsr3_spv.h` (built by `source/scripts/build-fsr3-shader.py`), `gpu/vk/shaders/fsr3/`,
+  `hle/scene_jitter.c/.h`, `nvn_res.c`, `shader.h`, `options.c/.h`, `main.c`, `launcher/code-insnhooks.txt`.
+- **Measured** (RTX 3080, headless runs of `isolated-cam` jumped to ch3's `p180_kaminarimonArea`, resolution 2):
+  - GPU about 6.7 to 7.8 ms a frame at 2880x1632, so about 1 ms (4 sampled frames each, camera turning). Video memory for its
+    images 389 MB at 3200x1792, 119 MB at 1707x956.
+  - Still camera: edges smooth, the picture in place (within 0.07 px of `fsr3=0`). Turning camera: the world stays
+    sharp with smooth edges.
+  - 7,200 frames with 7 new histories; in the run that logged them, all were camera cuts or loads. Resolution steps
+    (3200x1792, 2880x1632, 2720x1536) kept the history.
+  - `fsr=1.5`, `resolution=1.6`, 90 FPS, film grain on and `dither=0` together: same frame rate as without it.
+  - ctest: the same 14 of 140 tests fail with and without the change. The user's saves unchanged in every run.
+- **Fixed while testing:** the translator dropped the stage's mark, so FSR never ran; two of the game's frames can fall in
+  one of the renderer's, and FSR skipped the second (199 new histories in 7,200 frames).
+- **Known problem:** the player's character blurs while the camera turns (face and mask most). It has only the
+  camera's vectors, which are wrong for what moves with the camera. Fixed by step 2, above.
+- **Not done:** object vectors; the quality modes; sharpening; the launcher's setting; the moving fade pattern (only
+  `dither` 0 and 2 would need it: 3, the default, has no pattern). Not checked: the Vulkan validation layer (run in step 2; it is on
+  this PC), AMD and Intel cards, the shop and cutscenes up close, play by hand.
 
 ## Release 0.4.3 (2026-12-06)
 
@@ -1160,7 +1363,7 @@ save: a new player's shader preparation (our cache empty, the driver's warm), th
   more runs with clocks logged every second did not repeat it. Cause not known: the driver's power state is the lead.
 - **Not tested:** hand play, other chapters, runs longer than 140 s, the AMD card.
 
-## FSR 3.1: what it needs (plan, 2026-11-17; not started)
+## FSR 3.1: what it needs (plan, 2026-11-17; steps 1 to 3 done 2026-12-20)
 
 Today the port has FSR 1 only (`gpu/vk/fsr1.c`, `fsr=` in the INI): the scene is drawn at `resolution / fsr`, the
 game's final draw goes to an image of that size, and EASU + RCAS take it to the window (`nvn_res.c`
@@ -1415,7 +1618,7 @@ Before 0.1.1. Not measured again on the current build (`diagnostics/chapter12-20
 
 | issue | state |
 |---|---|
-| FSR 3.1 | planned above, not started |
+| FSR 3.1 | steps 1 to 3 (anti-aliasing, camera and object motion, sharpening) and upscaling, with DLSS too, done 2026-12-20; 70% of the draws with bones have the camera's motion only |
 | Frame rates above 60 | 90 released in 0.3.5 (experimental); step 2's frame counters installed, not played by hand (sections above) |
 | Replay on its own thread | measured 2026-11-17 (section above); needs hand play and AMD before a release |
 | Chapter 14 verse 7 crash (nvmap handle reuse) | fixed 2026-11-10, waits for the user's replay of that verse |
