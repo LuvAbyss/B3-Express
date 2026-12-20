@@ -10,6 +10,7 @@
 u8* g_mem;
 int g_verbose;
 int g_opt_docked;
+int g_frames;
 static unsigned test_checks, test_objects, test_kobjs;
 static u32 test_next_handle = 0x100;
 
@@ -110,6 +111,7 @@ KEvent* owned_event(const char* name) {
    ahead); the renderer keeps what it was asked to show */
 static u32 shown_n, shown_nvmap, shown_w, shown_h, shown_pitch, shown_layout, shown_bhl, shown_fmt, fence_n, fence_id;
 static u32 paced;
+static u64 shown_frame;
 static int hold;
 static void (*held_fn)(void*);
 static void* held_arg;
@@ -123,13 +125,18 @@ void nv_gpu_call_after(u32 n, u32* id, const u32* val, void (*fn)(void*), void* 
         fn(arg);
 }
 void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                    u32 transform) {
+                    u32 transform, u64 frame) {
     (void)offset, (void)crop, (void)transform;
     shown_n++;
+    shown_frame = frame;
     shown_nvmap = nvmap_id, shown_w = w, shown_h = h, shown_pitch = pitch;
     shown_layout = layout, shown_bhl = bhl, shown_fmt = fmt;
 }
 void present_pace(u32 interval) { paced = interval; }
+static u64 shown_frame_started; /* a frame's number, given as the game takes its buffer */
+static u64 test_frame_start(void) { return ++shown_frame_started; }
+static const Renderer test_renderer = {.frame_start = test_frame_start};
+const Renderer* g_renderer = &test_renderer;
 
 static u32 rd32(u64 a) {
     u32 v;
@@ -222,6 +229,7 @@ int main(void) {
     CHECK(transact(BQ_QUEUE_BUFFER, q, sizeof q) == 20);
     CHECK(rd32(0x4010) == 1280 && rd32(0x4014) == 720 && rd32(0x401c) == 1 && rd32(0x4020) == 0);
     CHECK(fence_n == 1 && fence_id == 5 && shown_n == 1 && shown_nvmap == 7 && shown_w == 1280 && shown_h == 720);
+    CHECK(shown_frame && shown_frame == shown_frame_started);
     CHECK(shown_pitch == 5120 && shown_layout == 3 && shown_bhl == 4 && shown_fmt == 1);
     CHECK(vi.layer[0].slot[0].state == SLOT_FREE);
     paced = 0;

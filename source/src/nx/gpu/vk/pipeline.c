@@ -675,6 +675,7 @@ static VkPipeline pipe_create(const PipeKey* k, int prep, u64 id) {
                                                   VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT,
                                                   VK_SHADER_STAGE_GEOMETRY_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
     VkPipelineTessellationStateCreateInfo ts;
+    VkPipelineLayout layout = k->layout ? k->layout : g_vk_playout;
     u32 nst = 0, s;
     modules[0] = k->vs;
     modules[1] = k->tcs;
@@ -817,12 +818,12 @@ static VkPipeline pipe_create(const PipeKey* k, int prep, u64 id) {
                                        .pDepthStencilState = &ds,
                                        .pColorBlendState = &cb,
                                        .pDynamicState = &dy,
-                                       .layout = g_vk_playout};
+                                       .layout = layout};
     VkPipeline p = VK_NULL_HANDLE;
     if (g_vk.has_gpl) {
         VkPipelineDynamicStateCreateInfo dy2 = dy; /* the stride belongs to vertex input */
         VkGraphicsPipelineCreateInfo base = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pDynamicState = &dy2, .layout = g_vk_playout};
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pDynamicState = &dy2, .layout = layout};
         VkGraphicsPipelineCreateInfo c = base;
         VkPipeline libs[LIB_PARTS];
         PipeKey m;
@@ -873,6 +874,7 @@ static VkPipeline pipe_create(const PipeKey* k, int prep, u64 id) {
         m.patch = k->patch;
         m.polygon = k->polygon;
         m.depth_clamp = k->depth_clamp;
+        m.layout = k->layout;
         c = base;
         c.pNext = &ri;
         c.stageCount = nst - 1; /* the fragment stage is last */
@@ -886,6 +888,7 @@ static VkPipeline pipe_create(const PipeKey* k, int prep, u64 id) {
         pm_lock(&g_lib_lk);
         m.fs = mod_key(k->fs);
         pm_unlock(&g_lib_lk);
+        m.layout = k->layout;
         c = base;
         c.pNext = &ri;
         c.stageCount = 1;
@@ -911,7 +914,7 @@ static VkPipeline pipe_create(const PipeKey* k, int prep, u64 id) {
         VkPipelineLibraryCreateInfoKHR pl = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR, .libraryCount = LIB_PARTS, .pLibraries = libs};
         VkGraphicsPipelineCreateInfo link = {
-            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &pl, .layout = g_vk_playout};
+            .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &pl, .layout = layout};
         t0 = plat_ns();
         VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pcache, 1, &link, NULL, &p));
         t0 = plat_ns() - t0;

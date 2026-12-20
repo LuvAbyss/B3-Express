@@ -8,7 +8,8 @@
 #include "nx/runtime/ini.h"
 
 void video_init(const char* title);
-void video_poll(void);     /* events and input, once per main loop pass */
+/* events and input, once per main loop pass (tick), and between two of them when the controls are read more often */
+void video_poll(int tick);
 void frontend_frame(void); /* screenshots and the unattended limits, after each pass */
 
 /* the backend's .ini settings (the touch screen's mode) */
@@ -26,6 +27,8 @@ int backend_kbm_mouse_camera(void);
    hold the mouse. Each call marks the camera as taking the mouse, so for the next 100 ms the poll doesn't make the
    mouse's motion into the right stick */
 int backend_mouse_look(float* dx, float* dy);
+/* what the next call would give, without taking it */
+int backend_mouse_look_ahead(float* dx, float* dy);
 /* Offers a .ini or command line setting to the backend, the on-screen controls and the unattended options: 1 when
    one of them took it */
 int backend_ini(const char* k, const char* v);

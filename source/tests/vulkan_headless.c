@@ -470,7 +470,7 @@ int main(int argc, char** argv) {
                 expected = (expected ^ pixels[sy * w + sx]) * 1099511628211ull;
             }
         u64 before = vk_frame_id();
-        g_renderer->present_buffer(address, w, h, w * 4, 0, 0, 1, region, transform);
+        g_renderer->present_buffer(address, w, h, w * 4, 0, 0, 1, region, transform, 0);
         CHECK(vk_frame_id() == before + 1);
         CHECK(!g_vk.surface && !g_vk.swapchain);
         CHECK(g_renderer->screenshot(shot) == expected);
@@ -490,7 +490,7 @@ int main(int argc, char** argv) {
     }
     /* Even a present without an image submits and retires the current frame slot. */
     u64 before = vk_frame_id();
-    g_renderer->present_buffer(0, 0, 0, 0, 0, 0, 1, full, 0);
+    g_renderer->present_buffer(0, 0, 0, 0, 0, 0, 1, full, 0, 0);
     CHECK(vk_frame_id() == before + 1);
     vk_finish();
     free(g_mem);

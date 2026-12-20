@@ -11,6 +11,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include "nx/gpu/vk/framegen.h"
+#include "nx/gpu/vk/fsr3.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
@@ -18,6 +21,7 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/gpu/vk/reflex.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/renderer.h"
 
@@ -68,7 +72,7 @@ static int vkr_start(void) {
     if (!vk_init()) return 0;
     g_vk_scale = g_opt_resf;       /* the .ini keeps resolution within 0.25 to 4 (options.c) */
     g_vk_anisotropy = g_opt_aniso; /* the sampler table keeps what it makes: anisotropy applies at start */
-    g_vk_lod_bias = g_opt_lod_bias;
+    g_vk_lod_bias = g_opt_lod_bias - log2f(vk_fsr3_ratio()); /* an upscaled scene's textures: the output's detail */
     if (g_vk_lod_bias != 0.0f) LOG("vulkan: texture LOD bias %+.2f on mipmapped 3D surfaces\n", (double)g_vk_lod_bias);
     if (g_vk_anisotropy > 1 && !g_vk.feat.samplerAnisotropy)
         LOG("vulkan: this GPU has no anisotropic filtering, so anisotropy=%d does nothing\n", g_vk_anisotropy);
@@ -280,6 +284,7 @@ typedef struct {
     VkSemaphore sem;
     u32 idx;
     int game;
+    u64 frame; /* its number for Reflex, 0 none */
     u64 due, handed, seq;
 } PtFrame;
 static PtFrame g_pt;
@@ -327,7 +332,11 @@ static void pt_present(void) {
                            .swapchainCount = 1,
                            .pSwapchains = &f.sc,
                            .pImageIndices = &f.idx};
+    vk_framegen_present(f.game ? f.frame : 0);
+    vk_reflex_present(f.frame, &pi);
     VkResult r = vkQueuePresentKHR(g_vk.gfx, &pi);
+    vk_reflex_presented(f.frame);
+    vk_framegen_presented(f.frame);
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR || r == VK_ERROR_SURFACE_LOST_KHR) {
         if (g_pt_result != VK_ERROR_SURFACE_LOST_KHR) g_pt_result = r;
     } else
@@ -372,9 +381,23 @@ void vk_present_drop(void) {
     pm_unlock(&g_pt_lock);
 }
 
+/* reflex=1: the least the frames wait for their slots, over 30 of them, is time their input could be read later by. A
+   late frame moves the slots of all after it, and they would give it back by PT_SLACK a frame, over seconds: the game
+   starts its frames later at once, and the display keeps its pace. 2 ms stay for the frames that take longer */
+#define HOLD_KEPT 2000000ull
+static void pt_hold(u64 held) {
+    static u64 least = ~0ull;
+    static u32 n;
+    if (held < least) least = held;
+    if (++n < 30) return;
+    if (least > HOLD_KEPT) present_pace_later(least - HOLD_KEPT);
+    least = ~0ull;
+    n = 0;
+}
+
 /* hands the frame just submitted to the present thread, or presents it at once when its slot has come (or it isn't
    one of the game's paced frames). Under vk_queue_lock */
-static void pt_hand(u32 idx, VkSemaphore sem, int game) {
+static void pt_hand(u32 idx, VkSemaphore sem, int game, u64 frame) {
     static int off = -1; /* SNX_PRESENT_THREAD=0: each frame presented as it comes, as before, still measured */
     u64 now = plat_ns(), period = game ? present_period_ns() : 0, due = now;
     if (off < 0) {
@@ -384,6 +407,7 @@ static void pt_hand(u32 idx, VkSemaphore sem, int game) {
     }
     if (period && !off && g_pt_last && g_pt_last + period - PT_SLACK > now) due = g_pt_last + period - PT_SLACK;
     if (game) g_pt_last = due;
+    if (period && g_opt_reflex) pt_hold(due - now);
     if (!g_pt_started && due > now) {
         pc_init(&g_pt_cond);
         g_pt_started = plat_thread(pt_main, NULL, 0) == 0 ? 1 : -1;
@@ -394,6 +418,7 @@ static void pt_hand(u32 idx, VkSemaphore sem, int game) {
     g_pt.sem = sem;
     g_pt.idx = idx;
     g_pt.game = game;
+    g_pt.frame = frame;
     g_pt.due = due;
     g_pt.handed = now;
     g_pt.seq++;
@@ -408,7 +433,7 @@ static void pt_hand(u32 idx, VkSemaphore sem, int game) {
    black alone, with the on-screen controls and the game's menu over it; then the frame's commands are submitted and
    the image presented. A game's frame (game) also moves the per-present bookkeeping, and without src shows nothing.
    Under vk_lock */
-static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
+static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 frame) {
     /* the size the swapchain was made for, not the extent the surface clamped it to: that can stay different */
     int ww, wh, srgb = src ? is_srgb(src->f.vk) : g_sc_srgb, shown = backend_window_shown();
     vk_queue_lock();
@@ -497,6 +522,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
                 flip_src(&blit, transform); /* render targets stay in guest order */
                 vkCmdBlitImage(cb, src->img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, sc,
                                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
+                if (game && vk_framegen_on()) vk_framegen_hudless(cb, frame, &blit);
             }
             {
                 int safe[4] = {(int)cx, (int)cy, (int)cw, (int)ch};
@@ -525,9 +551,10 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game) {
     }
     /* Offscreen frames still submit and advance the frame ring. g_last remains available for readback. */
     vk_submit(wait, VK_PIPELINE_STAGE_2_CLEAR_BIT, signal);
+    vk_reflex_recorded(frame);
     vk_frame_next(); /* every show used this frame's slot and acquire semaphore, the menu's own too */
     vk_queue_lock();
-    if (signal) pt_hand(idx, signal, game);
+    if (signal) pt_hand(idx, signal, game, frame);
     /* what the presents since the last show() answered, this one's when it went out at once */
     if (g_pt_result == VK_ERROR_OUT_OF_DATE_KHR || (g_pt_result == VK_SUBOPTIMAL_KHR && !g_vk.sc_turned))
         recreate = 1;
@@ -560,7 +587,7 @@ static u64 surf_save(Surf* s, u32 x, u32 y, u32 w, u32 h, u32 transform, const c
 /* the game queued a buffer for display: show it, letterboxed to the window. A frame that can't be shown (minimized,
    no image to draw to) is still submitted, with the per-present bookkeeping, so frames don't pile up */
 static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                               u32 transform) {
+                               u32 transform, u64 frame) {
     vk_lock();
     vk_buf_writable_abort(); /* a draw abandoned during setup has no shader writes to land */
     vk_render_end();
@@ -609,7 +636,7 @@ static void vkr_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout
                 (unsigned long long)cpu_addr, g_capture_path, g_last_w, g_last_h, src->sw, src->sh, transform,
                 (unsigned long long)surf_save(src, g_last_x, g_last_y, g_last_w, g_last_h, transform, g_capture_path));
     }
-    show(src, x1 - x0, y1 - y0, transform, 1);
+    show(src, x1 - x0, y1 - y0, transform, 1, frame);
     __atomic_store_n(&g_shown_ns, plat_ns(), __ATOMIC_RELAXED);
     vk_unlock();
 }
@@ -626,7 +653,7 @@ static void vkr_refresh(void) {
     if (!vk_trylock()) return;
     last = now;
     vk_render_end();
-    show(g_last, g_last_w, g_last_h, g_last_transform, 0);
+    show(g_last, g_last_w, g_last_h, g_last_transform, 0, 0);
     vk_unlock();
 }
 
@@ -713,6 +740,7 @@ static u64 vkr_screenshot(const char* path) {
 
 const Renderer vk_renderer = {
     .name = "Vulkan",
+    .library = vk_framegen_prepare,
     .start = vkr_start,
     .mem_may_have_changed = vkr_mem_may_have_changed,
     .clear = vkr_clear,
@@ -736,6 +764,7 @@ const Renderer vk_renderer = {
     .samples_enable = vkr_samples_enable,
     .samples_report = vkr_samples_report,
     .stream_end = vk_release_submit,
+    .frame_start = vk_reflex_frame_start,
     .present_buffer = vkr_present_buffer,
     .screenshot = vkr_screenshot,
     .refresh = vkr_refresh,

@@ -862,6 +862,10 @@ add_executable(snx-test-astc astc_decode.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/tex
 snx_test_target(snx-test-astc 23)
 add_test(NAME astc_decode COMMAND snx-test-astc)
 
+add_executable(snx-test-prevpos prevpos.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/prevpos.c")
+snx_test_target(snx-test-prevpos 23)
+add_test(NAME prevpos COMMAND snx-test-prevpos)
+
 # the shared fonts pl.c hands out when a game folder has none: the stand-ins compiled in (cmake/shared_fonts.cmake)
 if(NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-pl-fonts pl_fonts.c "${CMAKE_BINARY_DIR}/generated/shared_fonts.c")

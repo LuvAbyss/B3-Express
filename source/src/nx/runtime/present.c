@@ -15,14 +15,14 @@
 int g_frames;
 
 void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                    u32 transform) {
+                    u32 transform, u64 frame) {
     u64 a = nvmap_addr_by_id(nvmap_id);
     if (!a) {
         WARN_LIMIT(5, "vi: buffer of nvmap id %u has no memory, not shown\n", nvmap_id);
         return;
     }
     /* the flips are the display's: the guest's buffer is never turned */
-    g_renderer->present_buffer(a + offset, w, h, pitch, layout, bhl, fmt, crop, transform);
+    g_renderer->present_buffer(a + offset, w, h, pitch, layout, bhl, fmt, crop, transform, frame);
     __atomic_add_fetch(&g_frames, 1, __ATOMIC_RELAXED);
     cheats_frame();
 }
@@ -43,6 +43,9 @@ u64 present_period_ns(void) {
     return fps == SNX_FPS_GAME ? 1000000000u / (u64)g_vi_hz * interval : 1000000000u / (u64)fps;
 }
 
+static u64 g_pace_later; /* atomic */
+void present_pace_later(u64 ns) { __atomic_store_n(&g_pace_later, ns, __ATOMIC_RELAXED); }
+
 void present_pace(u32 interval) {
     u64 refresh, period, now, next, late;
     __atomic_store_n(&g_pace_interval, interval, __ATOMIC_RELAXED);
@@ -62,6 +65,7 @@ void present_pace(u32 interval) {
         g_pace_restarts += g_pace_last != 0;
         next = now;
     }
+    next += __atomic_exchange_n(&g_pace_later, 0, __ATOMIC_RELAXED);
     g_pace_last = next;
     if (next > now) g_pace_slept_ns += next - now;
     pm_unlock(&g_pace_lock);

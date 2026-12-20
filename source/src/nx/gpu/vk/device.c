@@ -8,6 +8,10 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
+#include "nx/gpu/vk/dlss.h"
+#include "nx/gpu/vk/framegen.h"
+#include "nx/gpu/vk/framewarp.h"
+#include "nx/gpu/vk/reflex.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/nvn_res.h"
 
@@ -358,11 +362,13 @@ static int create_device(void) {
     g_shader_stage_point_size = want->shaderTessellationAndGeometryPointSize != 0;
     g_shader_geometry = want->geometryShader != 0;
     g_shader_tessellation = want->tessellationShader != 0;
-    const char* ext[12];
+    const char* ext[24];
     const char* markers = getenv("SNX_GPU_MARKERS");
     int want_markers = markers && atoi(markers) > 0, has_marker = 0, has_fault = 0;
     u32 next = 0;
     int has_shader_clock = 0, has_budget = 0, has_gpl = 0, has_lib = 0, has_eds3 = 0;
+    int has_latency = 0, reflex = vk_reflex_wanted();
+    int has_ngx = 0, ngx = g_vk.props.vendorID == 0x10DE && (vk_dlss_wanted() || vk_framewarp_wanted());
     if (!g_opt_headless) ext[next++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
     {
         u32 n = 0;
@@ -380,6 +386,11 @@ static int create_device(void) {
             if (!strcmp(e[i].extensionName, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME)) has_eds3 = 1;
             if (!strcmp(e[i].extensionName, VK_AMD_BUFFER_MARKER_EXTENSION_NAME)) has_marker = 1;
             if (!strcmp(e[i].extensionName, VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) has_fault = 1;
+            has_latency += !strcmp(e[i].extensionName, VK_NV_LOW_LATENCY_2_EXTENSION_NAME) ||
+                           !strcmp(e[i].extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME);
+            has_ngx += !strcmp(e[i].extensionName, VK_NVX_BINARY_IMPORT_EXTENSION_NAME) ||
+                       !strcmp(e[i].extensionName, VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME) ||
+                       !strcmp(e[i].extensionName, VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME);
             /* a portability driver's subset must be enabled when it has one (MoltenVK) */
             if (!strcmp(e[i].extensionName, "VK_KHR_portability_subset")) ext[next++] = "VK_KHR_portability_subset";
         }
@@ -458,10 +469,12 @@ static int create_device(void) {
     /* Enable mirror clamp and vertex shader Layer output when the device supports them. */
     g_vk.has_mirror_clamp = q12.samplerMirrorClampToEdge;
     g_vk.has_indirect_count = q12.drawIndirectCount != 0;
+    ngx = ngx && has_ngx == 3 && q12.bufferDeviceAddress;
     VkPhysicalDeviceVulkan12Features f12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
                                             .pNext = &f11,
                                             .samplerMirrorClampToEdge = q12.samplerMirrorClampToEdge,
                                             .timelineSemaphore = VK_TRUE,
+                                            .bufferDeviceAddress = ngx,
                                             .drawIndirectCount = q12.drawIndirectCount,
                                             .shaderFloat16 = q12.shaderFloat16,
                                             .shaderOutputViewportIndex = q12.shaderOutputViewportIndex,
@@ -506,7 +519,26 @@ static int create_device(void) {
         ext[next++] = VK_KHR_SHADER_CLOCK_EXTENSION_NAME;
     }
     if (g_vk.has_host_import) ext[next++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME; /* no features to enable */
-    if (has_budget) ext[next++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME;                  /* for the log, vk_mem_log */
+    if (ngx) { /* for NGX, only when it is to run */
+        ext[next++] = VK_NVX_BINARY_IMPORT_EXTENSION_NAME;
+        ext[next++] = VK_NVX_IMAGE_VIEW_HANDLE_EXTENSION_NAME;
+        ext[next++] = VK_KHR_PUSH_DESCRIPTOR_EXTENSION_NAME;
+    }
+    VkPhysicalDevicePresentIdFeaturesKHR present_id = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_ID_FEATURES_KHR, .pNext = chain, .presentId = VK_TRUE};
+    VkPhysicalDevicePresentWaitFeaturesKHR present_wait = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PRESENT_WAIT_FEATURES_KHR, .pNext = &present_id, .presentWait = VK_TRUE};
+    reflex = reflex && has_latency == 2;
+    if (reflex) { /* a driver with both extensions has the feature */
+        chain = &present_id;
+        ext[next++] = VK_KHR_PRESENT_ID_EXTENSION_NAME;
+        ext[next++] = VK_NV_LOW_LATENCY_2_EXTENSION_NAME;
+        if (vk_reflex_stats()) { /* a driver with Reflex has this one too */
+            chain = &present_wait;
+            ext[next++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
+        }
+    }
+    if (has_budget) ext[next++] = VK_EXT_MEMORY_BUDGET_EXTENSION_NAME; /* for the log, vk_mem_log */
     VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT egpl = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT,
         .graphicsPipelineLibrary = VK_TRUE};
@@ -553,6 +585,10 @@ static int create_device(void) {
                               .pEnabledFeatures = &g_vk.feat};
     if (!VK_OK(vkCreateDevice(g_vk.phys, &dci, NULL, &g_vk.dev))) return 0;
     volkLoadDevice(g_vk.dev);
+    if (g_opt_upscaler == 2) vk_dlss_start(ngx && vk_dlss_wanted());
+    if (g_opt_frame_warp) vk_framewarp_start(ngx && vk_framewarp_wanted());
+    vk_framegen_start();
+    if (vk_reflex_wanted()) vk_reflex_start(reflex);
     vkGetDeviceQueue(g_vk.dev, g_vk.gfx_family, 0, &g_vk.gfx);
     vkGetDeviceQueue(g_vk.dev, g_vk.compute_family, second ? 1 : 0, &g_vk.compute);
     VmaVulkanFunctions vf = {.vkGetInstanceProcAddr = vkGetInstanceProcAddr,
@@ -767,7 +803,8 @@ static int swapchain_make(int srgb) {
     VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
     for (u32 i = 0; i < nm && vsync < 2; i++)
         if (ms[i] == VK_PRESENT_MODE_MAILBOX_KHR) mode = ms[i];
-    for (u32 i = 0; i < nm && !vsync; i++)
+    /* generated frames go out between two refreshes as well, and Streamline can't have them wait under Vulkan */
+    for (u32 i = 0; i < nm && (!vsync || vk_framegen_on()); i++)
         if (ms[i] == VK_PRESENT_MODE_IMMEDIATE_KHR) mode = ms[i];
     free(ms);
 
@@ -783,8 +820,14 @@ static int swapchain_make(int srgb) {
                                                   ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                                   : caps.currentTransform;
     VkSwapchainKHR old = g_vk.swapchain;
-    if (old) vkDeviceWaitIdle(g_vk.dev);
+    if (old) {
+        vk_framegen_present(0); /* off while its swapchain changes */
+        vkDeviceWaitIdle(g_vk.dev);
+    }
+    VkSwapchainLatencyCreateInfoNV latency = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_LATENCY_CREATE_INFO_NV,
+                                              .latencyModeEnable = VK_TRUE};
     VkSwapchainCreateInfoKHR ci = {.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
+                                   .pNext = vk_reflex_on() ? &latency : NULL,
                                    .surface = g_vk.surface,
                                    .minImageCount = count,
                                    .imageFormat = fmt.format,
@@ -836,6 +879,7 @@ static int swapchain_make(int srgb) {
         mode == VK_PRESENT_MODE_MAILBOX_KHR     ? "mailbox"
         : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate"
                                                 : "fifo");
+    vk_reflex_swapchain();
     return 1;
 }
 

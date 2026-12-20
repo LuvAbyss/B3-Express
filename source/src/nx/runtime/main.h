@@ -28,10 +28,13 @@ void crash_report(void* host_pc, void* fault, int sig);
    its layout, format and size, the crop rectangle (left, top, right, bottom; all 0 for the whole buffer) and the
    transform's flips (bit 0 horizontal, bit 1 vertical) */
 void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                    u32 transform);
+                    u32 transform, u64 frame);
 /* the wait before vi hands the game a buffer for its next frame, as fps_limit says: with fps_limit=game until the
    frame before has been on the display for interval refreshes (its swap interval) */
 void present_pace(u32 interval);
+/* the next frame starts ns later, and the schedule after it with it: it would only have waited for the display. Any
+   thread (gpu/vk/renderer.c, with reflex=1) */
+void present_pace_later(u64 ns);
 extern u64 g_pace_slept_ns, g_pace_restarts; /* time present_pace held the game back; schedules given up as too late */
 /* the swap interval of the frame present_pace last paced: 2 and more are the game's own 30 FPS (or lower) stretches,
    loads and in-engine scenes, which the renderer's smoothness numbers leave out */

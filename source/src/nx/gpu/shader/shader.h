@@ -55,6 +55,7 @@ typedef struct {
     u32 cs_local[3];
     int shared_size;
     u32 gbuf_wmask;   /* global buffers the program writes */
+    int scene_read; /* a pixel stage that reads the finished scene (gpu/vk/nvn_res.c post_stage) */
     int dither_blend; /* gpu/vk/dither.c made the fade a blend: it writes its alpha at location 0, index 1 */
     struct {
         u32 cbuf_off;

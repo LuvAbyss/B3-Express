@@ -311,16 +311,25 @@ static void mouse_hold(int on) {
     __atomic_store_n(&g_look_y, 0, __ATOMIC_RELAXED);
 }
 int backend_kbm_mouse_camera(void) { return g_mouse_cam; }
+/* motion in 1/64 counts as backend_mouse_look gives it; age: since the camera last took it */
+static int look_counts(u64 age, i32 x, i32 y, float* dx, float* dy) {
+    float scale = (float)g_mouse_sens / (100.0f * 64.0f);
+    /* motion from before the camera took the mouse was the right stick's already */
+    if (!__atomic_load_n(&g_mouse_held_win, __ATOMIC_RELAXED) || age > LOOK_RECENT) return 0;
+    *dx = (float)x * scale;
+    *dy = (float)(g_mouse_invert ? -y : y) * scale;
+    return 1;
+}
 int backend_mouse_look(float* dx, float* dy) {
     u64 now = plat_ns(), was = __atomic_exchange_n(&g_look_taken, now, __ATOMIC_RELAXED);
     i32 x = __atomic_exchange_n(&g_look_x, 0, __ATOMIC_RELAXED);
     i32 y = __atomic_exchange_n(&g_look_y, 0, __ATOMIC_RELAXED);
-    float scale = (float)g_mouse_sens / (100.0f * 64.0f);
-    /* motion from before the camera took the mouse was the right stick's already */
-    if (!__atomic_load_n(&g_mouse_held_win, __ATOMIC_RELAXED) || now - was > LOOK_RECENT) return 0;
-    *dx = (float)x * scale;
-    *dy = (float)(g_mouse_invert ? -y : y) * scale;
-    return 1;
+    return look_counts(now - was, x, y, dx, dy);
+}
+int backend_mouse_look_ahead(float* dx, float* dy) {
+    u64 was = __atomic_load_n(&g_look_taken, __ATOMIC_RELAXED); /* before the clock: the age is never below 0 */
+    i32 x = __atomic_load_n(&g_look_x, __ATOMIC_RELAXED), y = __atomic_load_n(&g_look_y, __ATOMIC_RELAXED);
+    return look_counts(plat_ns() - was, x, y, dx, dy);
 }
 static void mouse_cam_set(const IniOpt* o, const char* v) {
     (void)o;
@@ -545,6 +554,10 @@ void video_init(const char* title) {
         }
     }
 #endif
+    {
+        const char* vulkan = g_renderer->library();
+        if (vulkan) SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, vulkan);
+    }
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
     gamepad_scan();
     /* SDL subsystem initialization belongs to the main thread, before the guest can open audout sessions. */
@@ -1187,7 +1200,8 @@ static int kbm_mouse_event(const SDL_Event* e) {
     }
     return 0;
 }
-void video_poll(void) {
+void video_poll(int tick) {
+    static i32 mouse_rx, mouse_ry; /* the stick the mouse was at the last tick: it is made from a whole tick's motion */
     SDL_Event e;
     char* left = __atomic_load_n(&g_fatal_left, __ATOMIC_ACQUIRE);
     if (left) { /* another thread's fatal error, left for this thread to show */
@@ -1284,7 +1298,7 @@ void video_poll(void) {
     }
     /* the scripted presses act like keys, stick keys included. Bits 16..23 (the stick directions as buttons) can be
        scripted too, but the stick keys (40..47) are no npad buttons */
-    if (g_wheel_left && !--g_wheel_left) g_wheel_bits = 0;
+    if (tick && g_wheel_left && !--g_wheel_left) g_wheel_bits = 0;
     if (g_mouse_again && !menu_had && !overlay_shown() && !vpad_editing()) { /* the menu closed: the mouse again */
         g_mouse_again = 0;
         mouse_hold(g_mouse_cam);
@@ -1302,8 +1316,14 @@ void video_poll(void) {
     if (g_mouse_held_win) {
         if (plat_ns() - __atomic_load_n(&g_look_taken, __ATOMIC_RELAXED) < LOOK_RECENT)
             g_mouse_dx = g_mouse_dy = 0; /* the game's camera turns by the mouse itself (hle/mouse_look.c) */
-        else
+        else if (tick) {
             mouse_stick(&rx, &ry);
+            mouse_rx = rx;
+            mouse_ry = ry;
+        } else {
+            rx = mouse_rx;
+            ry = mouse_ry;
+        }
     }
     pm_lock(&g_pad_input_lock);
     /* Each SDL slot is one guest Npad. Keyboard, scripted and on-screen input also drive No1. */

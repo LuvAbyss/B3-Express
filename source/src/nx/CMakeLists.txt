@@ -39,7 +39,8 @@ snx_component(kernel hle/kernel/kernel.c hle/kernel/thread.c hle/kernel/sync.c h
 snx_component(hle hle/services/services.c hle/services/audren.c hle/services/audren_dsp.c hle/services/pl.c hle/services/sm.c hle/services/am.c hle/services/set.c hle/services/time.c hle/services/acc.c hle/services/audio.c
               hle/services/misc.c hle/services/ldr.c hle/services/network/bsd.c hle/services/network/dns.c
               hle/services/network/nifm.c hle/services/network/ssl.c hle/filesystem/fs.c hle/services/hid.c hle/services/hid_motion.c hle/services/hid_touch.c hle/services/vi.c hle/services/nvdrv.c
-              hle/nvn/nvn.c hle/nvn/shadow.c hle/nvn/cmdlist.c hle/nvn/kick.c hle/scene60.c hle/model_lod.c hle/aspect.c hle/mouse_look.c)
+              hle/nvn/nvn.c hle/nvn/shadow.c hle/nvn/cmdlist.c hle/nvn/kick.c hle/scene60.c hle/model_lod.c hle/aspect.c hle/mouse_look.c hle/scene_jitter.c
+              hle/bone_slots.c)
 # the shared fonts' stand-ins (cmake/shared_fonts.cmake), which hle/services/pl.c hands out
 target_sources(snx_hle PRIVATE "${CMAKE_BINARY_DIR}/generated/shared_fonts.c")
 # the IPC interfaces of the services (docs/IPC.md): their dispatchers are generated, the handlers are in the services'
@@ -78,7 +79,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/shaderdec.cmake")
 snx_shaderdec(snx_shader)
 snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/cmd.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/texture.c
                  gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/pipeline.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/compute.c gpu/vk/nvn_res.c
-                 gpu/vk/pending_pages.c gpu/vk/astc.c gpu/vk/prompts.c gpu/vk/dither.c gpu/vk/defer.c gpu/vk/fsr1.c gpu/vk/ui.c gpu/texture/etc2.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp
+                 gpu/vk/pending_pages.c gpu/vk/astc.c gpu/vk/prompts.c gpu/vk/dither.c gpu/vk/defer.c gpu/vk/fsr1.c gpu/vk/fsr3.c gpu/vk/dlss.c gpu/vk/reflex.c gpu/vk/ngx.c gpu/vk/framewarp.c gpu/vk/framegen.c gpu/vk/prevpos.c gpu/vk/ui.c gpu/texture/etc2.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/vma.cpp
                  "${volk_SOURCE_DIR}/volk.c")
 set(components core kernel hle video gpu platform shader vk)
 # third-party code (vma.cpp is VMA's implementation)

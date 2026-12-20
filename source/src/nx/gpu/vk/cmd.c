@@ -8,6 +8,7 @@
    submit would reset them mid-draw, and wait for the GPU at every submit. */
 #include <stdlib.h>
 #include "nx/runtime/platform/log.h"
+#include "nx/gpu/vk/reflex.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/runtime/platform/plat.h"
 
@@ -327,6 +328,7 @@ void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore s
                                    .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT}};
     VkCommandBufferSubmitInfo c = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, .commandBuffer = cb};
     VkSubmitInfo2 si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+                        .pNext = vk_reflex_submit(),
                         .waitSemaphoreInfoCount = nw,
                         .pWaitSemaphoreInfos = w,
                         .commandBufferInfoCount = 1,

@@ -496,6 +496,7 @@ void vk_pipeline_init(void);
 VkSh* vk_shader_get(const GpuChannel* ch, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
                     u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed);
 typedef struct {
+    VkPipelineLayout layout; /* VK_NULL_HANDLE: g_vk_playout */
     VkShaderModule vs, fs;
     VkShaderModule tcs, tes, gs; /* tessellation control and evaluation, geometry: VK_NULL_HANDLE when off */
     u32 patch;                   /* control points of a patch, with tessellation */

@@ -39,8 +39,12 @@ extern int g_opt_diag, g_opt_shadows, g_opt_prof;
 extern int g_opt_auto_stub_ipc;
 extern int g_opt_network; /* network: 1 = the game is online through the host (hle/services/network) */
 extern float g_opt_resf;  /* resolution: the scale of render targets */
-extern float g_opt_fsr, g_opt_fsr_sharpness; /* fsr: scene smaller than resolution by this, 0 off; stops */
-extern int g_opt_vsync;                      /* vsync: 0 = at once, 1 = mailbox, 2 = FIFO */
+extern int g_opt_upscaler, g_opt_upscaler_mode; /* 0 off, 1 FSR 3.1, 2 DLSS (gpu/vk/fsr3.c); 0 to 4 */
+extern int g_opt_reflex;                        /* gpu/vk/reflex.c */
+extern int g_opt_frame_warp;                    /* gpu/vk/framewarp.c */
+extern int g_opt_frame_generation;              /* frames made for each of the game's: gpu/vk/framegen.c */
+extern float g_opt_fsr, g_opt_fsr_sharpness;    /* fsr: scene smaller than resolution by this, 0 off; stops */
+extern int g_opt_vsync;                         /* vsync: 0 = at once, 1 = mailbox, 2 = FIFO */
 extern int g_opt_mute_unfocused; /* mute_unfocused: 1 = the sound stops while another window has the focus */
 extern int g_opt_frame_rate;     /* frame_rate: 60, or 61 to 120 where hle/scene60.c knows the game */
 extern int g_opt_cutscene_fps;   /* cutscene_fps: 30 as the game asks, 60 where hle/scene60.c knows the game */

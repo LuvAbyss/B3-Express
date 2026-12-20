@@ -10,12 +10,19 @@
 #include "nx/gpu/vk/nvn_res.h"
 #include "nx/runtime/main.h"
 #include "nx/gpu/vk/fsr1.h"
+#include "nx/gpu/vk/dlss.h"
+#include "nx/gpu/vk/framegen.h"
+#include "nx/gpu/vk/framewarp.h"
+#include "nx/gpu/vk/fsr3.h"
 #include "nx/gpu/vk/dither.h"
+#include "nx/gpu/vk/prevpos.h"
 #include "nx/runtime/main.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/ui.h"
 #include "nx/runtime/options.h"
 #include "nx/hle/aspect.h"
+#include "nx/hle/scene_jitter.h"
+#include "nx/hle/bone_slots.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
@@ -25,8 +32,8 @@ void vk_nvn_window_size(u32 w, u32 h) {
     g_rp_win_w = w;
     g_rp_win_h = h;
 }
-static int rp_fsr_on(void) { return g_opt_fsr > 1.0f && vk_fsr1_ready(); }
-static float rp_scene_scale(void) { return rp_fsr_on() ? g_vk_scale / g_opt_fsr : g_vk_scale; }
+static int rp_fsr_on(void) { return g_opt_fsr > 1.0f && vk_fsr1_ready() && !vk_fsr3_on(); }
+static float rp_scene_scale(void) { return rp_fsr_on() ? g_vk_scale / g_opt_fsr : g_vk_scale / vk_fsr3_ratio(); }
 /* aspect_ratio wider than 16:9 (hle/aspect.c): the game's window is wider but its scene targets keep 16:9 sizes and
    its last pass stretches them into it. Such a target is made this much wider again, so the scene has the window's
    pixels across (Witch Time's rs_xstretch, runtime/nvn_vk_draw.c, GPL-3.0-or-later) */
@@ -34,7 +41,7 @@ static float rp_xstretch(void) {
     float a = aspect_ratio();
     return a > 16.0f / 9.0f ? a * 9.0f / 16.0f : 1.0f;
 }
-static int rp_scaling(void) { return g_vk_scale != 1.0f || rp_fsr_on() || rp_xstretch() != 1.0f; }
+static int rp_scaling(void) { return g_vk_scale != 1.0f || rp_fsr_on() || vk_fsr3_on() || rp_xstretch() != 1.0f; }
 /* what prepared shaders are for, beside the driver: the scaling (FragCoord in the game's pixels) and dither=N, which
    change pixel stages. 0 and 1 with dither=0, as before it existed. The launcher reads it back (shaders_ready) */
 static int prep_mode(void) { return rp_scaling() + 2 * g_opt_dither; }
@@ -251,6 +258,7 @@ static struct {
     VkShaderModule mod;
     VkShaderModule cut; /* dither=3, a stage made to blend its fade: the same with the even pattern's discard, for
                            the pipelines that can't blend by it (pipe_key) */
+    VkShaderModule was; /* upscaler=, a vertex stage with bones: the same with last frame's position (prevpos.c) */
     ShaderInfo si;
     u32 spv_hash; /* the same across runs, for the logs */
 } g_mod[MODULES];
@@ -325,25 +333,27 @@ static void dither_stage(u32** spv, size_t* words, ShaderInfo* si, const u8* cod
     stages++, compares += n;
     if (stages <= 3 || stages % 100 == 0) LOG("nvn-live: object fade: %d stages changed, %d fades\n", stages, compares);
 }
-/* film_grain=0: the constant buffer word to read as 0 in a pixel stage, or 0. Bayonetta 3 draws its grain in four
-   tonemap stages as colour * (1 + (0.5 - noise) * c4[13]) (m_GrainIntensity), so 0 there removes it and keeps the
-   vignette. The stages are known by the FNV-1a hash of their code (from the program header at data + 0x30,
-   control + 0x6f8 bytes, the offset basis xor 1) that Witch Time found by translating every pixel stage of the game:
-   4 of 5,485 have it (github.com/Zexyen/Witch-Time, runtime/nvn_vk_m4.c stage_fx, GPL-3.0, issue 86) */
-static u32 grain_word(int stage, const u8* code, u32 window) {
-    static const u64 tonemap[] = {0x44931dbda608639dull, 0x48c1d6be354413c1ull, 0xe84083dddb26435cull,
-                                  0xe3b5d8050915b977ull};
-    static int logged;
+/* The pixel stages that read the finished scene, known by the FNV-1a hash of their code (from the program header at data
+   + 0x30, control + 0x6f8 bytes, the offset basis xor 1) that Witch Time found by translating every pixel stage of the
+   game (github.com/Zexyen/Witch-Time, runtime/nvn_vk_m4.c stage_fx, GPL-3.0, issues 86 and 118): its four tonemaps, 1,
+   and the two that take the bloom's first step down, 2. 0 for any other */
+static int post_stage(int stage, const u8* code, u32 window) {
+    static const u64 known[] = {0x44931dbda608639dull, 0x48c1d6be354413c1ull, 0xe84083dddb26435cull,
+                                0xe3b5d8050915b977ull, 0x1a41284bacd70a1cull, 0xa6fbe1d9cb8d40e5ull};
     u64 h = 0xcbf29ce484222325ull ^ 1u;
     u32 i;
-    if (g_opt_film_grain || stage != ST_FS || window < 0x50) return 0;
+    if ((g_opt_film_grain && !vk_fsr3_on()) || stage != ST_FS || window < 0x50) return 0;
     for (i = 0; i < window - 0x50; i++) h = (h ^ code[i]) * 0x100000001b3ull;
-    for (i = 0; i < 4; i++)
-        if (h == tonemap[i]) {
-            if (logged++ < 4) LOG("nvn-live: film grain off in tonemap stage %016llx\n", (unsigned long long)h);
-            return (4u << 16 | 13u) + 1;
-        }
+    for (i = 0; i < 6; i++)
+        if (h == known[i]) return i < 4 ? 1 : 2;
     return 0;
+}
+/* film_grain=0: the constant buffer word to read as 0 in a pixel stage, or 0. The tonemaps draw the grain as
+   colour * (1 + (0.5 - noise) * c4[13]) (m_GrainIntensity), so 0 there removes it and keeps the vignette */
+static u32 grain_word(int post) {
+    if (g_opt_film_grain || post != 1) return 0;
+    LOG_LIMIT(4, "nvn-live: film grain off in a tonemap stage\n");
+    return (4u << 16 | 13u) + 1;
 }
 /* the stage's SPIR-V for key, the caller to free it. Under vk_lock: the translator's state is shared */
 static u32* stage_spirv(int stage, const u8* code, u32 window, int compute_stub, const u8* cb1, u32 cb1_size,
@@ -353,6 +363,7 @@ static u32* stage_spirv(int stage, const u8* code, u32 window, int compute_stub,
     ShaderInfo si;
     VkCbReads reads = {NULL, 0};
     u32* spv;
+    int post;
     if (compute_stub) { /* no program header: 80 zero bytes stand in for one, as the renderer frames compute code */
         memset(framed, 0, 80);
         memcpy(framed + 80, code, window);
@@ -362,7 +373,8 @@ static u32* stage_spirv(int stage, const u8* code, u32 window, int compute_stub,
     memset(&si, 0, sizeof si);
     si.stage = stage;
     si.host_scale = rp_scaling();
-    si.zero_cbuf = grain_word(stage, code, window);
+    post = post_stage(stage, code, window);
+    si.zero_cbuf = grain_word(post);
     if (stage == ST_CS && cs_local) {
         memcpy(si.cs_local, cs_local, sizeof si.cs_local);
         si.shared_size = (int)shared;
@@ -394,6 +406,7 @@ static u32* stage_spirv(int stage, const u8* code, u32 window, int compute_stub,
     if (spv && stage == ST_FS) dither_stage(&spv, words, &si, code, window, cut, cut_words);
     g_cb1 = NULL;
     free(reads.r);
+    si.scene_read = post; /* the translator hands back a new record */
     *out = si;
     return spv;
 }
@@ -475,6 +488,13 @@ int vk_nvn_shader(int stage, u64 code_gva, u32 window, int compute_stub, u64 cb1
                 if (vkCreateShaderModule(g_vk.dev, &ci, NULL, &g_mod[g_nmod].cut) != VK_SUCCESS)
                     g_mod[g_nmod].cut = VK_NULL_HANDLE;
                 making(NULL, 0, 0);
+            }
+            g_mod[g_nmod].was = VK_NULL_HANDLE;
+            if (vk_fsr3_on() && stage == ST_VS) {
+                size_t was_words;
+                u32* was = prevpos_patch(spv, words, &was_words);
+                if (was) g_mod[g_nmod].was = vk_module_spv(was, was_words);
+                free(was);
             }
             r = g_nmod++;
             spv_dump(h, stage, spv, words, code, window, cb1_gva, cb1_size);
@@ -962,6 +982,7 @@ typedef struct NvnPipe {
     u64 t_queued, t_begun, t_done; /* ns: into the queue, a worker took it, made */
     u32 nbind, bstream[17];        /* each vertex binding's stream, ~0u for the constant one */
     char why[48];
+    struct NvnPipe* mover; /* the one that draws its motion vectors (rp_mover_pipe) */
     struct NvnPipe* next;
 } NvnPipe;
 static NvnPipe* g_pipe[1024];
@@ -1849,6 +1870,7 @@ static struct {
     u32 rw, rh;
     float psx, psy; /* the pass's image / game pixels */
     int fsr_win;    /* 1 + the window target the final draw of FSR 1 stands in for */
+    int up_col;     /* 1 + the target rp_up_draw's image stands in for */
     int fs_src;     /* the draw's first fragment texture that is a target, -1 for none */
     int movie;      /* the draw's fragment stage samples a movie picture's Y plane (rp_movie_bars) */
     u64 fsr_frames;
@@ -2708,10 +2730,10 @@ static const RpTarget* rp_pass_target(void) {
         if (g_rp.col[i] >= 0) return &g_rp.t[g_rp.col[i]];
     return g_rp.dep >= 0 ? &g_rp.t[g_rp.dep] : NULL;
 }
-static void rp_fsr_restore(void) { /* a final draw given up on: the window is the target again */
-    if (!g_rp.fsr_win) return;
-    g_rp.col[0] = g_rp.fsr_win - 1;
-    g_rp.fsr_win = 0;
+static void rp_fsr_restore(void) { /* a final draw given up on, or the tonemap's end: the game's target again */
+    if (!g_rp.fsr_win && !g_rp.up_col) return;
+    g_rp.col[0] = (g_rp.fsr_win ? g_rp.fsr_win : g_rp.up_col) - 1;
+    g_rp.fsr_win = g_rp.up_col = 0;
     g_rp.dirty = 1;
 }
 static void rp_targets_body(const NvnTarget* color, u32 n, const NvnTarget* depth) {
@@ -3793,6 +3815,54 @@ static int rp_target_of(const u32* tic, u64 gva) {
     if (memo[k].at >= 0) g_rp.t[memo[k].at].used = g_rp.frame;
     return memo[k].at;
 }
+/* FSR 3.1 and DLSS give the finished scene the window's size, whatever the game's resolution step. The game's chain
+   after it is the bloom, the tonemap into an image of the scene's size, then one draw that stretches that over the
+   window. The game's texture coordinates are fractions, so larger images can stand in for both: UP_SCENE, the upscaler's
+   output, for the scene where the tonemap reads it (the bloom takes a scene-size copy from the scene's own image), and
+   UP_POST for what the tonemap draws to, for whoever reads that until the game draws it without an upscaler's run */
+enum { UP_SCENE, UP_POST };
+#define UP_KEY(i) (5ull << 61 | (u64)(i)) /* no texture's address, and never the one to go for another image */
+static struct {
+    int at[2];
+    u64 scene, post; /* the addresses they stand in for, 0 none */
+    u64 warped;      /* the frame, + 1, UP_POST was last turned in (rp_up_warp) */
+    u32 w, h;        /* the scene's size by the game */
+} g_up = {.at = {-1, -1}};
+static int rp_up_image(int which, const RpTarget* like) {
+    u32 sw = (u32)((float)g_rp_win_w * g_vk_scale + 0.5f), sh = (u32)((float)g_rp_win_h * g_vk_scale + 0.5f);
+    RpTarget* r;
+    NvnTarget t;
+    int i = g_up.at[which];
+    if (i >= 0 && g_rp.t[i].gpu == UP_KEY(which)) {
+        r = &g_rp.t[i];
+        if (r->sw == sw && r->sh == sh && r->f == like->f) { /* one image for every step of the game's resolution */
+            r->w = like->w;
+            r->h = like->h;
+            r->sx = (float)sw / (float)r->w;
+            r->sy = (float)sh / (float)r->h;
+            r->used = g_rp.frame;
+            return i;
+        }
+        rp_retire(i);
+    }
+    memset(&t, 0, sizeof t);
+    t.gpu = UP_KEY(which);
+    t.w = like->w;
+    t.h = like->h;
+    t.layers = 1;
+    g_rp_want[0] = sw;
+    g_rp_want[1] = sh;
+    return g_up.at[which] = rp_target_vk(&t, like->f, 2);
+}
+/* the image to sample for a target, itself unless one stands in for it */
+static int rp_up_read(int target, int post) {
+    const RpTarget* r = &g_rp.t[target];
+    int which = r->gpu == g_up.post ? UP_POST : post == 1 && r->gpu == g_up.scene ? UP_SCENE : -1;
+    if (which < 0 || r->w != g_up.w || r->h != g_up.h || g_up.at[which] < 0 ||
+        g_rp.t[g_up.at[which]].gpu != UP_KEY(which))
+        return target;
+    return g_up.at[which];
+}
 /* rp_tex_ready's lookups, which the stage's set takes over: its module, and a texture's place in g_tc (its key there)
    and its image of the replay's. Used once, and only while both still hold what they did */
 static struct {
@@ -4024,7 +4094,10 @@ static int rp_stage_set(int mod, const NvnStageBind* b, int stage, VkDescriptorS
                 (unsigned long long)g_rp.draws, stage, i, target, (unsigned long long)g_rp.t[target].gpu,
                 (int)g_rp.t[target].f, rp_bound(target), g_rp.t[target].fb, g_tc[slot].tic[0], g_tc[slot].tic[2],
                 (int)vk_tex_view_type(st), g_rp.col[0], g_rp.col[1], g_rp.dep, g_rp.t[target].w, g_rp.t[target].h);
-        if (target >= 0 && g_rp.t[target].fb && rp_bound(target)) target = g_rp.t[target].fb - 1;
+        if (target >= 0 && g_rp.t[target].fb && rp_bound(target))
+            target = g_rp.t[target].fb - 1;
+        else if (target >= 0 && g_rp.live)
+            target = rp_up_read(target, si->scene_read);
         if (target >= 0) { /* drawn earlier in this frame: the replay's image */
             static const VkComponentSwizzle sw[8] = {VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
                                                      VK_COMPONENT_SWIZZLE_R,    VK_COMPONENT_SWIZZLE_G,
@@ -4357,8 +4430,44 @@ static VkRect2D rp_scissor(const NvnDrawDyn* y) { /* the scissor within the rend
     if (y1 < y0) y1 = y0;
     return (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}};
 }
-static void rp_dynamic(const NvnDrawDyn* y, const NvnPipeDesc* d, u32 primitive) {
+static void rp_dyn_set(const RpDyn* n) { /* what of it the pass doesn't have yet */
     VkCommandBuffer cb = g_rp.cb;
+    int all = !g_rpd.valid, f;
+#define DYN_NEW(field) (all || memcmp(&n->field, &g_rpd.d.field, sizeof n->field))
+    if (DYN_NEW(vp)) vkCmdSetViewportWithCount(cb, 1, &n->vp);
+    if (DYN_NEW(sc)) vkCmdSetScissorWithCount(cb, 1, &n->sc);
+    if (DYN_NEW(b[0])) vkCmdSetCullMode(cb, n->b[0]);
+    if (DYN_NEW(b[1])) vkCmdSetFrontFace(cb, (VkFrontFace)n->b[1]);
+    if (DYN_NEW(b[2])) vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)n->b[2]);
+    if (DYN_NEW(b[3])) vkCmdSetDepthTestEnable(cb, n->b[3]);
+    if (DYN_NEW(b[4])) vkCmdSetDepthWriteEnable(cb, n->b[4]);
+    if (DYN_NEW(b[5])) vkCmdSetDepthCompareOp(cb, (VkCompareOp)n->b[5]);
+    if (DYN_NEW(b[6])) vkCmdSetStencilTestEnable(cb, n->b[6]);
+    if (DYN_NEW(db)) vkCmdSetDepthBoundsTestEnable(cb, n->db);
+    if (DYN_NEW(dbr)) vkCmdSetDepthBounds(cb, n->dbr[0], n->dbr[1]);
+    if (g_vk.has_dyn_clamp && DYN_NEW(dc)) vkCmdSetDepthClampEnableEXT(cb, n->dc);
+    for (f = 0; f < 2; f++)
+        if (DYN_NEW(s[f])) {
+            VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
+            vkCmdSetStencilOp(cb, face, (VkStencilOp)n->s[f][0], (VkStencilOp)n->s[f][1], (VkStencilOp)n->s[f][2],
+                              (VkCompareOp)n->s[f][3]);
+            vkCmdSetStencilReference(cb, face, n->s[f][4]);
+            vkCmdSetStencilCompareMask(cb, face, n->s[f][5]);
+            vkCmdSetStencilWriteMask(cb, face, n->s[f][6]);
+        }
+    if (DYN_NEW(b[7])) vkCmdSetDepthBiasEnable(cb, n->b[7]);
+    if (all || memcmp(n->f, g_rpd.d.f, 12)) vkCmdSetDepthBias(cb, n->f[0], n->f[1], n->f[2]);
+    if (all || n->f[3] != g_rpd.d.f[3]) vkCmdSetLineWidth(cb, n->f[3]);
+    if (all || memcmp(&n->f[4], &g_rpd.d.f[4], 16)) vkCmdSetBlendConstants(cb, &n->f[4]);
+#undef DYN_NEW
+    if (all) { /* never change */
+        vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
+        vkCmdSetRasterizerDiscardEnable(cb, VK_FALSE);
+    }
+    g_rpd.d = *n;
+    g_rpd.valid = 1;
+}
+static void rp_dynamic(const NvnDrawDyn* y, const NvnPipeDesc* d, u32 primitive) {
     VkImageAspectFlags za = g_rp.dep >= 0 ? g_rp.t[g_rp.dep].aspect : 0;
     int depth = (za & VK_IMAGE_ASPECT_DEPTH_BIT) != 0, stencil = (za & VK_IMAGE_ASPECT_STENCIL_BIT) != 0, f;
     float x = (float)y->viewport[0], top = (float)y->viewport[1], vw = (float)y->viewport[2],
@@ -4382,7 +4491,6 @@ static void rp_dynamic(const NvnDrawDyn* y, const NvnPipeDesc* d, u32 primitive)
     if (rp_debug() & 2) depth = 0;                                   /* 2: no depth test */
     {
         RpDyn n;
-        int all = !g_rpd.valid;
         memset(&n, 0, sizeof n);
         n.vp = vp;
         n.sc = sc;
@@ -4415,39 +4523,7 @@ static void rp_dynamic(const NvnDrawDyn* y, const NvnPipeDesc* d, u32 primitive)
         n.dbr[0] = n.db ? clamp01(y->depth_bounds[0]) : 0.0f;
         n.dbr[1] = n.db ? clamp01(y->depth_bounds[1]) : 1.0f;
         n.dc = g_vk.has_dyn_clamp && d->depth_clamp;
-#define DYN_NEW(field) (all || memcmp(&n.field, &g_rpd.d.field, sizeof n.field))
-        if (DYN_NEW(vp)) vkCmdSetViewportWithCount(cb, 1, &n.vp);
-        if (DYN_NEW(sc)) vkCmdSetScissorWithCount(cb, 1, &n.sc);
-        if (DYN_NEW(b[0])) vkCmdSetCullMode(cb, n.b[0]);
-        if (DYN_NEW(b[1])) vkCmdSetFrontFace(cb, (VkFrontFace)n.b[1]);
-        if (DYN_NEW(b[2])) vkCmdSetPrimitiveTopology(cb, (VkPrimitiveTopology)n.b[2]);
-        if (DYN_NEW(b[3])) vkCmdSetDepthTestEnable(cb, n.b[3]);
-        if (DYN_NEW(b[4])) vkCmdSetDepthWriteEnable(cb, n.b[4]);
-        if (DYN_NEW(b[5])) vkCmdSetDepthCompareOp(cb, (VkCompareOp)n.b[5]);
-        if (DYN_NEW(b[6])) vkCmdSetStencilTestEnable(cb, n.b[6]);
-        if (DYN_NEW(db)) vkCmdSetDepthBoundsTestEnable(cb, n.db);
-        if (DYN_NEW(dbr)) vkCmdSetDepthBounds(cb, n.dbr[0], n.dbr[1]);
-        if (g_vk.has_dyn_clamp && DYN_NEW(dc)) vkCmdSetDepthClampEnableEXT(cb, n.dc);
-        for (f = 0; f < 2; f++)
-            if (DYN_NEW(s[f])) {
-                VkStencilFaceFlags face = f ? VK_STENCIL_FACE_BACK_BIT : VK_STENCIL_FACE_FRONT_BIT;
-                vkCmdSetStencilOp(cb, face, (VkStencilOp)n.s[f][0], (VkStencilOp)n.s[f][1], (VkStencilOp)n.s[f][2],
-                                  (VkCompareOp)n.s[f][3]);
-                vkCmdSetStencilReference(cb, face, n.s[f][4]);
-                vkCmdSetStencilCompareMask(cb, face, n.s[f][5]);
-                vkCmdSetStencilWriteMask(cb, face, n.s[f][6]);
-            }
-        if (DYN_NEW(b[7])) vkCmdSetDepthBiasEnable(cb, n.b[7]);
-        if (all || memcmp(n.f, g_rpd.d.f, 12)) vkCmdSetDepthBias(cb, n.f[0], n.f[1], n.f[2]);
-        if (all || n.f[3] != g_rpd.d.f[3]) vkCmdSetLineWidth(cb, n.f[3]);
-        if (all || memcmp(&n.f[4], &g_rpd.d.f[4], 16)) vkCmdSetBlendConstants(cb, y->blend_color);
-#undef DYN_NEW
-        if (all) { /* never change */
-            vkCmdSetPrimitiveRestartEnable(cb, VK_FALSE);
-            vkCmdSetRasterizerDiscardEnable(cb, VK_FALSE);
-        }
-        g_rpd.d = n;
-        g_rpd.valid = 1;
+        rp_dyn_set(&n);
     }
 }
 /* SNX_NVN_SUBMIT_EVERY=n (default 100, 0 off): with real writes, a list goes to the GPU every n draws and dispatches while
@@ -4525,6 +4601,376 @@ static void rp_fsr_end(void) {
     g_rp.col[0] = win;
     g_rp.fsr_win = 0;
     g_rp.dirty = 1;
+}
+#define F3_CAMERA 1024 /* bytes */
+/* upscaler=1, 2: the scene's draws tell its depth and camera, and the first draw that reads the finished scene's HDR colour
+   (post_stage: the bloom's first step, else the tonemap) has FSR 3.1 or DLSS resolve it first. After rp_tex_ready */
+static struct {
+    int depth;    /* the image of the scene's depth */
+    u64 depth_at; /* 1 + the frames these were seen in */
+    u64 camera_at;
+    u64 ran;
+    int jittered;
+    float camera[64];
+    u64 c3;                                  /* the camera's GPU address */
+    u8 c3_now[F3_CAMERA], c3_was[F3_CAMERA]; /* constant buffer 3 whole, this frame's and the one's before */
+    u64 c3_was_at;                           /* as camera_at */
+} g_f3;
+/* The objects that move by themselves, for FSR 3.1. A draw that writes the scene's depth with bones (constant buffer
+   14) other than the ones the game wrote for it a frame ago (hle/bone_slots.c) is noted as it is drawn. When FSR runs,
+   over the camera's motion vectors, each is drawn once more with the depth test at EQUAL: its vertex stage gives the
+   position with the last frame's bones and camera too (prevpos.c), and shaders/fsr3/fsr3_object.frag writes the way
+   there. The method is Witch Time's (runtime/nvn_vk_fsr.c, GPL-3.0); the shaders, the pass and the bones' bookkeeping
+   are this renderer's own. Left with the camera's motion: what tessellation, a geometry stage or an indirect draw
+   makes, an object's first frame, and a mesh whose pipeline isn't made yet */
+#define MOVERS 2048
+typedef struct {
+    NvnPipe* p;
+    VkDescriptorSet set; /* the draw's own, for its vertex stage */
+    VkBuffer vb[17], ib;
+    VkDeviceSize vo[17], vs[17];
+    u64 io, c3, frame_id;
+    VkDescriptorBufferInfo bones; /* the last frame's */
+    RpDyn dyn;
+    float pc[4];
+    u32 kind, index_type, count, instances, first, base_instance;
+    i32 base_vertex;
+} RpMover;
+static struct {
+    RpMover m[MOVERS];
+    u32 n;
+    u64 at; /* 1 + the frame of these */
+    VkDescriptorSetLayout ds;
+    VkPipelineLayout layout;
+    VkShaderModule fs;
+    NvnPipe* pipes;
+    u64 skinned, still, unpaired, full, unready, other_camera, drawn, frames; /* for the log */
+} g_mv;
+static int rp_mover_init(void) {
+    static int tried;
+    VkDescriptorSetLayoutBinding b[2];
+    VkDescriptorSetLayoutCreateInfo di = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = 2, .pBindings = b};
+    VkPushConstantRange pc = {VK_PUSH_STAGES, 0, 32};
+    VkDescriptorSetLayout l[2] = {g_vk_dslayout[0]};
+    VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                     .setLayoutCount = 2,
+                                     .pSetLayouts = l,
+                                     .pushConstantRangeCount = 1,
+                                     .pPushConstantRanges = &pc};
+    u32 i;
+    if (tried) return g_mv.fs != VK_NULL_HANDLE;
+    tried = 1;
+    for (i = 0; i < 2; i++)
+        b[i] =
+            (VkDescriptorSetLayoutBinding){i, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT, NULL};
+    if (vkCreateDescriptorSetLayout(g_vk.dev, &di, NULL, &g_mv.ds) != VK_SUCCESS) return 0;
+    l[PREVPOS_SET] = g_mv.ds;
+    if (vkCreatePipelineLayout(g_vk.dev, &li, NULL, &g_mv.layout) != VK_SUCCESS) return 0;
+    g_mv.fs = vk_fsr3_object_fs();
+    return g_mv.fs != VK_NULL_HANDLE;
+}
+static NvnPipe*
+rp_mover_pipe(NvnPipe* p) { /* many of the game's share one: what its fragment stage and blending were */
+    PipeKey k;
+    NvnPipe* q;
+    if (p->mover) return p->mover;
+    memset(&k, 0, sizeof k);
+    k.layout = g_mv.layout;
+    k.vs = g_mod[p->d.mod[0]].was;
+    k.fs = g_mv.fs;
+    k.topo_class = p->k.topo_class;
+    k.polygon = p->k.polygon;
+    k.depth_clamp = p->k.depth_clamp;
+    k.nattr = p->k.nattr;
+    k.nbind = p->k.nbind;
+    memcpy(k.attr, p->k.attr, sizeof k.attr);
+    memcpy(k.bind, p->k.bind, sizeof k.bind);
+    k.ncolor = 1;
+    k.color[0] = VK_FORMAT_R16G16_SFLOAT;
+    k.blend[0].mask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT;
+    k.depth = p->k.depth;
+    for (q = g_mv.pipes; q; q = q->next)
+        if (!memcmp(&q->k, &k, sizeof k)) return p->mover = q;
+    if (!(q = calloc(1, sizeof *q))) return NULL;
+    q->k = k;
+    q->d = p->d;
+    q->d.mod[4] = -1;
+    if (!pipe_enqueue(q)) { /* the queue is full: at a later draw */
+        free(q);
+        return NULL;
+    }
+    q->next = g_mv.pipes;
+    g_mv.pipes = q;
+    return p->mover = q;
+}
+static void rp_mover_note(NvnPipe* p, const NvnStageBind* bind, const NvnDrawDyn* y, const NvnDrawCall* call,
+                          VkDescriptorSet set, const VkBuffer* vb, const VkDeviceSize* vo, const VkDeviceSize* vs,
+                          VkBuffer ib, u64 io, const float* pc) {
+    const NvnRange* c14 = &bind[0].ubo[PREVPOS_BONES - 3];
+    u64 now = g_rp.frame + 1, cpu, prev, bytes = 0, off;
+    RpMover* m;
+    u8* q;
+    int i;
+    if (g_rp.dep < 0 || g_rp.dep != g_f3.depth || g_f3.depth_at + 1 < now || !y->depth_test || !y->depth_write ||
+        call->kind > 1 || p->d.mod[1] >= 0 || p->d.mod[2] >= 0 || p->d.mod[3] >= 0 || !g_mod[p->d.mod[0]].was ||
+        !c14->addr || !set)
+        return;
+    if (g_mv.at != now) g_mv.at = now, g_mv.n = 0;
+    g_mv.skinned++;
+    cpu = vk_nvn_cpu_of(c14->addr);
+    prev = cpu ? bone_slots_prev(cpu, g_rp.frame, &bytes) : 0;
+    if (bytes > c14->size) bytes = c14->size;
+    if (bytes > g_vk.props.limits.maxUniformBufferRange) bytes = g_vk.props.limits.maxUniformBufferRange;
+    /* both within the pools: their memory can't have gone */
+    for (i = 0; prev && i < g_nimport; i++)
+        if (prev >= g_import[i].cpu && prev - g_import[i].cpu + bytes <= g_import[i].size) break;
+    if (!prev || !bytes || i == g_nimport) {
+        g_mv.unpaired++;
+        return;
+    }
+    if (!memcmp(GP(cpu), GP(prev), bytes)) {
+        g_mv.still++;
+        return;
+    }
+    if (g_mv.n == MOVERS || !rp_mover_init() || !(q = rp_alloc(bytes, &off))) {
+        g_mv.full++;
+        return;
+    }
+    memcpy(q, GP(prev), bytes);
+    m = &g_mv.m[g_mv.n];
+    if (!(m->p = rp_mover_pipe(p))) return;
+    g_mv.n++;
+    m->bones = (VkDescriptorBufferInfo){g_rp.sbuf, off, bytes};
+    m->set = set;
+    memcpy(m->vb, vb, p->nbind * sizeof *vb);
+    memcpy(m->vo, vo, p->nbind * sizeof *vo);
+    memcpy(m->vs, vs, p->nbind * sizeof *vs);
+    m->ib = ib;
+    m->io = io;
+    m->c3 = bind[0].ubo[0].addr;
+    m->frame_id = vk_frame_id();
+    m->dyn = g_rpd.d;
+    m->dyn.b[3] = 1; /* depth test, write, compare; stencil test */
+    m->dyn.b[4] = 0;
+    m->dyn.b[5] = VK_COMPARE_OP_EQUAL;
+    m->dyn.b[6] = 0;
+    m->dyn.db = 0;
+    m->dyn.dbr[0] = 0.0f;
+    m->dyn.dbr[1] = 1.0f;
+    memcpy(m->pc, pc, sizeof m->pc);
+    m->kind = (u32)call->kind;
+    m->index_type = call->index_type;
+    m->count = call->count;
+    m->instances = call->kind == 1 && call->instances ? call->instances : 1;
+    m->first = call->first;
+    m->base_instance = call->base_instance;
+    m->base_vertex = call->base_vertex;
+}
+static void rp_movers(VkImageView mv, const float* k) { /* vk_fsr3_run's, after the camera's vectors */
+    const RpTarget* z = &g_rp.t[g_f3.depth];
+    VkDescriptorBufferInfo camera;
+    VkRenderingAttachmentInfo ca = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+                                    .imageView = mv,
+                                    .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+                                    .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+                                    .storeOp = VK_ATTACHMENT_STORE_OP_STORE},
+                              da = ca;
+    VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+                          .renderArea = {{0, 0}, {z->sw, z->sh}},
+                          .layerCount = 1,
+                          .colorAttachmentCount = 1,
+                          .pColorAttachments = &ca,
+                          .pDepthAttachment = &da};
+    u32 i, left = 0;
+    u64 off;
+    u8* q;
+    if (g_mv.at != g_rp.frame + 1 || !g_mv.n || g_f3.c3_was_at != g_rp.frame) return;
+    if (!(q = rp_alloc(F3_CAMERA, &off))) return;
+    memcpy(q, g_f3.c3_was, F3_CAMERA);
+    camera = (VkDescriptorBufferInfo){g_rp.sbuf, off, F3_CAMERA};
+    da.imageView = rp_view(g_f3.depth, z->f, VK_IMAGE_VIEW_TYPE_2D, z->aspect, NULL, 0);
+    rp_barrier();
+    vkCmdBeginRendering(g_rp.cb, &ri);
+    g_rpd.valid = 0;
+    for (i = 0; i < g_mv.n; i++) {
+        static VkDescriptorSet spare[32];
+        const RpMover* m = &g_mv.m[i];
+        VkWriteDescriptorSet w[2];
+        VkDescriptorSet sets[2] = {m->set};
+        float pc[8];
+        u32 b;
+        if (m->c3 != g_f3.c3) {
+            g_mv.other_camera++;
+            continue;
+        }
+        if (__atomic_load_n(&m->p->pending, __ATOMIC_ACQUIRE) || !m->p->p || m->frame_id + VK_FRAMES <= vk_frame_id()) {
+            g_mv.unready++;
+            continue;
+        }
+        if (!left) {
+            VkDescriptorSetLayout l[32];
+            for (b = 0; b < 32; b++) l[b] = g_mv.ds;
+            if (!vk_desc_alloc_n(l, 32, spare)) break;
+            left = 32;
+        }
+        sets[PREVPOS_SET] = spare[--left];
+        for (b = 0; b < 2; b++)
+            w[b] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                          .dstSet = sets[PREVPOS_SET],
+                                          .dstBinding = b,
+                                          .descriptorCount = 1,
+                                          .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                                          .pBufferInfo = b ? &m->bones : &camera};
+        vkUpdateDescriptorSets(g_vk.dev, 2, w, 0, NULL);
+        vkCmdBindPipeline(g_rp.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, m->p->p);
+        vkCmdBindDescriptorSets(g_rp.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_mv.layout, 0, 2, sets, 0, NULL);
+        if (m->p->k.nbind) vkCmdBindVertexBuffers2(g_rp.cb, 0, m->p->k.nbind, m->vb, m->vo, NULL, m->vs);
+        rp_dyn_set(&m->dyn);
+        memcpy(pc, m->pc, sizeof m->pc);
+        memcpy(pc + 4, k, 16);
+        vkCmdPushConstants(g_rp.cb, g_mv.layout, VK_PUSH_STAGES, 0, 32, pc);
+        if (m->kind) {
+            vkCmdBindIndexBuffer(g_rp.cb, m->ib, m->io,
+                                 m->index_type == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(g_rp.cb, m->count, m->instances, 0, m->base_vertex, m->base_instance);
+        } else
+            vkCmdDraw(g_rp.cb, m->count, 1, m->first, 0);
+        g_mv.drawn++;
+    }
+    vkCmdEndRendering(g_rp.cb);
+    rp_end_rendering(); /* forgets the state set here */
+    rp_barrier();
+    if (g_mv.frames++ % 3600 == 600)
+        LOG("nvn-live: FSR 3.1, draws with bones in %llu frames: %llu, %llu stood still, %llu without their last "
+            "bones, %llu under another camera, %llu pipeline not ready, %llu no room, %llu drawn with their motion\n",
+            (unsigned long long)g_mv.frames, (unsigned long long)g_mv.skinned, (unsigned long long)g_mv.still,
+            (unsigned long long)g_mv.unpaired, (unsigned long long)g_mv.other_camera, (unsigned long long)g_mv.unready,
+            (unsigned long long)g_mv.full, (unsigned long long)g_mv.drawn);
+}
+static int rp_hdr(const RpTarget* t) {
+    return t->f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 || t->f == VK_FORMAT_R16G16B16A16_SFLOAT;
+}
+static void rp_fsr3_draw(const NvnPipeDesc* d, const NvnStageBind* bind) {
+    u64 now = g_rp.frame + 1;
+    const RpTarget *c = g_rp.ncol && g_rp.col[0] >= 0 ? &g_rp.t[g_rp.col[0]] : NULL, *z;
+    int fs = shader_vk_set(ST_FS) % 5, i, post = d->mod[4] >= 0 && g_mod[d->mod[4]].si.scene_read;
+    if (!post && c && g_rp.dep >= 0) {
+        z = &g_rp.t[g_rp.dep];
+        if (c->w < 640 || c->w != z->w || c->h != z->h || c->sw != z->sw || !rp_hdr(c)) return;
+        g_f3.depth = g_rp.dep;
+        g_f3.depth_at = now;
+        if (g_f3.camera_at == now && g_f3.jittered) return;
+        u64 at = bind[0].ubo[0].size >= sizeof g_f3.camera ? vk_nvn_cpu_of(bind[0].ubo[0].addr) : 0;
+        float m[64];
+        if (!at) return;
+        memcpy(m, GP(at), sizeof m);
+        /* a perspective camera; the one with the jitter wins over any other in the frame (Halton(k, 3) is never 1/2) */
+        if (m[28] != 0.0f || m[29] != 0.0f || m[30] > -0.5f || m[31] != 0.0f) return;
+        if (g_f3.camera_at == now && m[22] == 0.0f) return;
+        if (g_f3.camera_at != now) {
+            memcpy(g_f3.c3_was, g_f3.c3_now, F3_CAMERA);
+            g_f3.c3_was_at = g_f3.camera_at;
+        }
+        memset(g_f3.c3_now, 0, F3_CAMERA);
+        memcpy(g_f3.c3_now, GP(at), bind[0].ubo[0].size < F3_CAMERA ? bind[0].ubo[0].size : F3_CAMERA);
+        g_f3.c3 = bind[0].ubo[0].addr;
+        memcpy(g_f3.camera, m, sizeof m);
+        g_f3.camera_at = now;
+        g_f3.jittered = m[22] != 0.0f;
+        return;
+    }
+    if (!post || g_f3.ran == now || g_f3.depth_at != now || g_f3.camera_at != now) return;
+    g_up.scene = 0;
+    z = &g_rp.t[g_f3.depth];
+    for (i = 0; i < g_mod[d->mod[4]].si.ntex && i < SH_MAXTEX; i++) {
+        int t = g_ready[fs].slot[i] >= 0 ? g_ready[fs].target[i] : -1;
+        if (t < 0 || rp_bound(t)) continue;
+        c = &g_rp.t[t];
+        if (c->w != z->w || c->h != z->h || c->sw != z->sw || c->sh != z->sh || !rp_hdr(c)) continue;
+        int up = rp_up_image(UP_SCENE, c);
+        if (up < 0) return;
+        c = &g_rp.t[t]; /* the images may have moved up by one */
+        const RpTarget* o = &g_rp.t[up];
+        VkFsr3Scene s = {.color = c->img,
+                         .depth = z->img,
+                         .out = o->img,
+                         .color_f = c->f,
+                         .depth_f = z->f,
+                         .uw = o->sw,
+                         .uh = o->sh,
+                         .color_view = rp_view(t, c->f, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, NULL, 0),
+                         .depth_view =
+                             rp_view(g_f3.depth, z->f, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_DEPTH_BIT, NULL, 0),
+                         .w = c->sw,
+                         .h = c->sh,
+                         .frame = g_rp.frame,
+                         .sharpness = __atomic_load_n(&g_opt_fsr_sharpness, __ATOMIC_RELAXED),
+                         .camera = g_f3.camera,
+                         .movers = rp_movers};
+        rp_end_rendering();
+        rp_barrier();
+        if (vk_fsr3_run(g_rp.cb, &s)) {
+            g_f3.ran = now;
+            scene_jitter_size(c->sw, c->sh, vk_fsr3_phases(c->sw, o->sw));
+            g_up.scene = c->gpu;
+            g_up.w = c->w;
+            g_up.h = c->h;
+        }
+        rp_barrier();
+        return;
+    }
+}
+/* the tonemap after an upscaler's run draws to UP_POST. After rp_fsr3_draw */
+static void rp_up_draw(const NvnPipeDesc* d) {
+    const RpTarget* c = g_rp.ncol && g_rp.col[0] >= 0 ? &g_rp.t[g_rp.col[0]] : NULL;
+    int now = g_f3.ran == g_rp.frame + 1 && g_up.scene, in;
+    if (!c || g_rp.up_col || c->w != g_up.w || c->h != g_up.h) return;
+    if (now && g_rp.col[1] < 0 && g_rp.dep < 0 && d->mod[4] >= 0 && g_mod[d->mod[4]].si.scene_read == 1)
+        g_up.post = c->gpu;
+    else if (c->gpu == g_up.scene) { /* the game draws another scene */
+        g_up.scene = 0;
+        return;
+    } else if (c->gpu != g_up.post)
+        return;
+    else if (!now) {
+        g_up.post = 0;
+        return;
+    }
+    in = rp_up_image(UP_POST, c);
+    if (in < 0) {
+        g_up.post = 0;
+        return;
+    }
+    g_rp.up_col = g_rp.col[0] + 1;
+    g_rp.col[0] = in;
+    g_rp.dirty = 1;
+}
+/* Frame Warp on UP_POST, and that picture to the frame generation, in the last place where the scene is whole and alone: as the window's draw takes it, before
+   the interface goes over that */
+static void rp_up_warp(const NvnPipeDesc* d) {
+    const RpTarget *w = g_rp.ncol && g_rp.col[0] >= 0 ? &g_rp.t[g_rp.col[0]] : NULL, *r;
+    u64 now = g_rp.frame + 1;
+    int fs = shader_vk_set(ST_FS) % 5, at = g_up.at[UP_POST], i, n;
+    VkFormat f;
+    if (!g_up.post || at < 0 || g_up.warped == now || g_f3.ran != now || !w || w->w != g_rp_win_w ||
+        w->h != g_rp_win_h || d->mod[4] < 0)
+        return;
+    n = g_mod[d->mod[4]].si.ntex;
+    for (i = 0; i < n && i < SH_MAXTEX; i++) {
+        int t = g_ready[fs].slot[i] >= 0 ? g_ready[fs].target[i] : -1;
+        if (t >= 0 && rp_up_read(t, 0) == at) break;
+    }
+    if (i >= n || i >= SH_MAXTEX) return;
+    g_up.warped = now;
+    r = &g_rp.t[at];
+    f = vk_srgb_as(r->f, 0); /* storage images have no sRGB */
+    VkWarpScene s = {.img = r->img, .f = f, .w = r->sw, .h = r->sh, .camera = g_f3.camera};
+    rp_end_rendering();
+    rp_barrier();
+    if (vk_framewarp_on()) vk_framewarp_run(g_rp.cb, &s);
+    if (vk_framegen_on()) vk_framegen_picture(s.img, s.w, s.h);
+    rp_barrier();
 }
 /* aspect_ratio other than 16:9 (hle/aspect.c): a movie is the 1280x720 Y and 640x360 UV planes VIC writes, drawn by
    one quad into the interface's 16:9 block in the middle of the window. The window behind it holds the scene the game
@@ -4639,6 +5085,11 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
             if (d->mod[s] >= 0) rp_tex_ready(d->mod[s], &bind[s]);
     t_set = vk_nvn_ns();
     g_dp[DP_TEX] += t_set - t_tex;
+    if (vk_fsr3_on() && g_rp.live) {
+        rp_fsr3_draw(d, bind);
+        rp_up_draw(d);
+        if (vk_framewarp_on() || vk_framegen_on()) rp_up_warp(d);
+    }
     if (rp_final_draw(y, call)) rp_fsr_begin();
     for (s = 0; s < 5; s++)
         if (d->mod[s] >= 0 && !rp_stage_set(d->mod[s], &bind[s], st_of[s], &set[s], &why)) RSKIP(why);
@@ -4744,6 +5195,7 @@ static void rp_draw_body(const NvnPipeDesc* d, const NvnStageBind* bind, const N
         memcpy(g_rpd.pc, pc, sizeof pc);
     }
     g_rpd.pipe = p->p;
+    if (vk_fsr3_on() && g_rp.live) rp_mover_note(p, bind, y, call, set[0], vb, vo, vs, ib, io, pc);
     dl = dl_row(d, bind, y, call);
     if (dl >= 0) vkCmdBeginQuery(g_rp.cb, g_dl.q, (u32)dl, VK_QUERY_CONTROL_PRECISE_BIT);
     u32 mk = mk_begin(d->mod, 0);
@@ -5074,7 +5526,9 @@ int vk_nvn_live_start(void) {
     LOG("nvn-live: host frames in the renderer's command buffer\n");
     if (rp_scaling())
         LOG("nvn-live: window %.2fx, scene %.2fx%s\n", (double)g_vk_scale, (double)rp_scene_scale(),
-            rp_fsr_on() ? ", FSR 1" : "");
+            rp_fsr_on()    ? ", FSR 1"
+            : vk_fsr3_on() ? vk_dlss_on() ? ", DLSS" : ", FSR 3.1"
+                           : "");
     if (g_opt_fsr > 1.0f && !vk_fsr1_ready()) WARN("nvn-live: this build has no FSR 1 shaders: fsr stays off\n");
     return 1;
 }
@@ -5264,6 +5718,7 @@ void vk_nvn_live_present(u64 gpu, u64 cpu, const char* out, int all) {
     if (!g_rp.live) return;
     dl_flush();
     g_rp.frame++;
+    if (vk_fsr3_on() && g_f3.ran != g_rp.frame) scene_jitter_size(0, 0, 8); /* nothing resolved it in this frame */
     {
         u64 now = plat_ns(), d = now - g_rp.last_present;
         static u64 slow_ns; /* SNX_NVN_SLOW_MS: frames past it get their breakdown line, 50 ms when unset */

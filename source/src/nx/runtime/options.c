@@ -24,8 +24,9 @@
 
 int g_opt_fullscreen, g_opt_docked = 1, g_opt_lang = 1, g_opt_fps = SNX_FPS_GAME, g_opt_diag, g_opt_shadows = 1;
 int g_opt_prof, g_opt_auto_stub_ipc = 1, g_opt_network, g_opt_vsync = 1, g_opt_aniso, g_opt_mute_unfocused = 1;
-int g_opt_frame_rate = 60, g_opt_cutscene_fps = 30, g_opt_film_grain = 1, g_opt_model_lod, g_opt_dither = 3,
-    g_opt_fast_renderer = 1;
+int g_opt_frame_rate = 60, g_opt_cutscene_fps = 30, g_opt_film_grain = 1, g_opt_upscaler, g_opt_upscaler_mode = 1, g_opt_reflex, g_opt_frame_warp,
+    g_opt_frame_generation,
+    g_opt_model_lod, g_opt_dither = 3, g_opt_fast_renderer = 1;
 int g_opt_hud_area;
 float g_opt_resf = 1, g_opt_lod_bias, g_opt_aspect, g_opt_fsr, g_opt_fsr_sharpness = 0.2f;
 
@@ -140,8 +141,33 @@ static const IniOpt g_graphics[] = {
      "0 = off; above 1 = AMD FSR 1: the 3D scene is drawn this many times smaller than resolution says, and upscaled.\n"
      "1.3 ultra quality, 1.5 quality, 1.7 balanced, 2 performance. The HUD stays at full resolution",
      INI_FLOAT, INI_STARTUP, &g_opt_fsr, 0, 3, NULL, "FSR 1", NULL, 0, 0},
-    {"fsr_sharpness", "0.2", "FSR 1's sharpening: 0 = the sharpest, 2 = the softest", INI_FLOAT, 0,
-     &g_opt_fsr_sharpness, 0, 2, NULL, "FSR 1 sharpening", NULL, 0, 0},
+    {"upscaler", "0",
+     "1 = AMD FSR 3.1, 2 = NVIDIA DLSS (an RTX card and your own nvngx_dlss.dll beside this program, else FSR 3.1): the\n"
+     "3D scene smoothed over several frames and upscaled to resolution. fsr does nothing then. Needs a game module\n"
+     "compiled with the .insnhooks file. Bayonetta 3 v1.2.0 only (gpu/vk/fsr3.c, dlss.c, hle/scene_jitter.c)",
+     INI_INT, INI_STARTUP, &g_opt_upscaler, 0, 2, NULL, "Upscaler", "Off|FSR 3.1|DLSS", 0, 0},
+    {"upscaler_mode", "1",
+     "How much smaller the upscaler's 3D scene is drawn: 0 = not at all (anti-aliasing only), 1 = quality (1.5 times),\n"
+     "2 = balanced (1.7), 3 = performance (2), 4 = ultra performance (3)",
+     INI_INT, INI_STARTUP, &g_opt_upscaler_mode, 0, 4, NULL, "Upscaler quality",
+     "Native|Quality|Balanced|Performance|Ultra performance", 0, 0},
+    {"fsr_sharpness", "0.2", "FSR 1's and FSR 3.1's sharpening: 0 = the sharpest, 2 = the softest", INI_FLOAT, 0,
+     &g_opt_fsr_sharpness, 0, 2, NULL, "FSR sharpening", NULL, 0, 0},
+    {"reflex", "0",
+     "1 = NVIDIA Reflex: the game's frame starts as late as the card can take it, so less time passes between the\n"
+     "controls and the picture, and the controls are read 250 times a second in place of 60. A GeForce 900 or newer",
+     INI_INT, INI_STARTUP, &g_opt_reflex, 0, 1, NULL, "NVIDIA Reflex", "Off|On", 0, 0},
+    {"frame_warp", "0",
+     "1 = NVIDIA Reflex 2 Frame Warp: each finished frame is turned by what the mouse moved since the game read it, just\n"
+     "before the interface goes over it. The mouse camera only, not a controller's stick. Needs upscaler=1 or 2, an RTX\n"
+     "card and your own nvngx_latewarp.dll beside this program. Best with reflex=1",
+     INI_INT, INI_STARTUP, &g_opt_frame_warp, 0, 1, NULL, "Frame Warp", "Off|On", 0, 0},
+    {"frame_generation", "0",
+     "NVIDIA DLSS Frame Generation: 1 to 5 = that many frames made between every two of the game's, 2x to 6x. Reflex runs\n"
+     "with it. Needs upscaler=1 or 2, an RTX 40 card or newer (over 1: RTX 50) and your own nvngx_dlssg.dll and\n"
+     "Streamline 2.14 beside this program: sl.interposer, sl.common, sl.dlss_g, sl.reflex, sl.pcl and NvLowLatencyVk.dll.\n"
+     "vsync does nothing then",
+     INI_INT, INI_STARTUP, &g_opt_frame_generation, 0, 5, NULL, "Frame Generation", "Off|2x|3x|4x|5x|6x", 0, 0},
     {"shadows", "1", "0 = skips shadow maps", INI_INT, 0, &g_opt_shadows, 0, 1, NULL, "Shadows", "Off|On", 0, 0},
     {"vsync", "1",
      "1 = mailbox: nothing tears and the newest finished frame is shown at each refresh; 2 = every frame waits its\n"

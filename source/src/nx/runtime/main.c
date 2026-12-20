@@ -13,6 +13,8 @@
 #include "nx/hle/scene60.h"
 #include "nx/hle/model_lod.h"
 #include "nx/hle/mouse_look.h"
+#include "nx/hle/scene_jitter.h"
+#include "nx/hle/bone_slots.h"
 #include "nx/hle/aspect.h"
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/nvdrv.h"
@@ -348,13 +350,14 @@ static void write_threads(u64 second) {
     fclose(f);
 }
 
+#define INPUT_NS 4000000
 static void frontend_loop(void) {
     const u64 period = 1000000000u / g_vi_hz;
     u64 tick = 0, next = plat_ns(), now, changed = next;
     int frames = 0, stalls = 0;
     while (!g_quit) {
         int shown;
-        video_poll();
+        video_poll(1);
         hid_update();
         vi_vsync_tick();
         if (++tick % 60 == 0) ini_poll(0);
@@ -380,10 +383,16 @@ static void frontend_loop(void) {
         }
         /* paced at the display's rate, from a schedule: one far behind (a stop in the debugger) starts again */
         next += period;
-        if (now > next + 100000000u)
-            next = now;
-        else if (next > now)
-            plat_sleep_ns((i64)(next - now));
+        if (now > next + 100000000u) next = now;
+        /* reflex: the controls are read between two ticks too, as the console reads its own every 4 to 5 ms: at 60 a
+           second the game saw them up to 16.7 ms late */
+        while (g_opt_reflex && next > now + INPUT_NS && !g_quit) {
+            plat_sleep_ns(INPUT_NS);
+            video_poll(0);
+            hid_update();
+            now = plat_ns();
+        }
+        if (next > now) plat_sleep_ns((i64)(next - now));
     }
     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
     snx_save_before_exit();
@@ -467,6 +476,8 @@ int snx_main(int argc, char** argv) {
     model_lod_init();
     aspect_init();
     mouse_look_init();
+    scene_jitter_init();
+    bone_slots_init();
     read_npdm();
     svc_core_init();
     svc_fs_init();

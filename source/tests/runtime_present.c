@@ -37,8 +37,9 @@ void logf_(int lvl, const char* fmt, ...) {
 }
 u64 nvmap_addr_by_id(u32 id) { return id == 7 ? 0x1000 : 0; }
 static u64 presented;
-static void test_present(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4], u32 t) {
-    (void)w, (void)h, (void)pitch, (void)layout, (void)bhl, (void)fmt, (void)crop, (void)t;
+static void test_present(u64 a, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4], u32 t,
+                         u64 frame) {
+    (void)frame, (void)w, (void)h, (void)pitch, (void)layout, (void)bhl, (void)fmt, (void)crop, (void)t;
     presented = a;
 }
 static Renderer test_renderer;
@@ -149,8 +150,8 @@ int main(void) {
     pacing();
     convert();
     test_renderer.present_buffer = test_present;
-    vi_show_buffer(7, 0x40, 1, 1, 4, 1, 0, 1, crop, 0);
-    vi_show_buffer(8, 0, 1, 1, 4, 1, 0, 1, crop, 0);
+    vi_show_buffer(7, 0x40, 1, 1, 4, 1, 0, 1, crop, 0, 0);
+    vi_show_buffer(8, 0, 1, 1, 4, 1, 0, 1, crop, 0, 0);
     CHECK(presented == 0x1040 && g_frames == 1, "presented %llx, %d frames", (unsigned long long)presented, g_frames);
     if (failures) {
         fprintf(stderr, "%u of %u checks failed\n", failures, checks);

@@ -13,6 +13,7 @@
    reached the fences it came with (on the GPU thread), and is free for the game again after that */
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/services/vi.h"
+#include "nx/gpu/renderer.h"
 #include "nx/hle/services/nvdrv.h"
 
 #include "hle/services/vi.swipc.inc"
@@ -66,6 +67,7 @@ typedef struct {
     u8 gbuf[VI_GBUF];
     i32 crop[4];
     u32 transform;
+    u64 frame; /* the number of the frame it was last taken for (gpu/renderer.h, frame_start) */
 } ViSlot;
 typedef struct {
     u64 layer_id; /* 0: unused */
@@ -243,6 +245,7 @@ static void vi_present(void* arg) {
     ViSlot* s = &l->slot[key & 0xff];
     u32 nvmap, offset, w, h, pitch, layout, bhl, fmt, transform;
     i32 crop[4];
+    u64 frame;
     pm_lock(&vi.lock);
     if (vi_key(li, (int)(key & 0xff)) != key || s->state != SLOT_QUEUED) {
         pm_unlock(&vi.lock);
@@ -259,10 +262,12 @@ static void vi_present(void* arg) {
     bhl = gb32(s, 0x80);
     memcpy(crop, s->crop, sizeof crop);
     transform = s->transform;
+    frame = s->frame;
     if (!pitch) pitch = gb32(s, 0x0c) * ((fmt >= 4 && fmt <= 7 && fmt != 5) ? 2 : 4);
     pm_unlock(&vi.lock);
     if (li == VI_SHOWN)
-        vi_show_buffer(nvmap, offset, w, h, pitch, layout, bhl, fmt, crop, transform & 3); /* the flips; no rotation */
+        vi_show_buffer(nvmap, offset, w, h, pitch, layout, bhl, fmt, crop, transform & 3, /* the flips; no rotation */
+                       frame);
     pm_lock(&vi.lock);
     if (vi_key(li, (int)(key & 0xff)) == key && s->state == SLOT_QUEUED) {
         s->state = SLOT_FREE;
@@ -322,7 +327,7 @@ static void vi_transact(ViLayer* l, u32 code, IpcBuf parcel, IpcBuf reply) {
     ParcelIn in;
     ParcelOut out;
     i32 status = BQ_OK, slot;
-    u32 v, interval = 0, gen, fence_none[9];
+    u32 v, interval = 0, gen = 0, fence_none[9];
     int qslot = -1, li = (int)(l - vi.layer), dequeued = 0, qbi_ok = 0, waits = 0;
     uintptr_t qkey = 0;
     u8 qbi[VI_QBI];
@@ -465,7 +470,14 @@ static void vi_transact(ViLayer* l, u32 code, IpcBuf parcel, IpcBuf reply) {
         }
         nv_gpu_call_after(n, ids, vals, vi_present, (void*)qkey);
     }
-    if (dequeued && li == VI_SHOWN) present_pace(interval); /* only the display's frames wait for it */
+    if (dequeued && li == VI_SHOWN) { /* only the display's frames wait for it */
+        u64 frame;
+        present_pace(interval);
+        frame = g_renderer->frame_start();
+        pm_lock(&vi.lock);
+        if (l->gen == gen) l->slot[slot].frame = frame;
+        pm_unlock(&vi.lock);
+    }
 }
 
 /* ============================================================ IHOSBinderDriver */

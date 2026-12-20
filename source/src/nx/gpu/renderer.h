@@ -9,7 +9,8 @@
 
 typedef struct Renderer {
     const char* name;
-    int (*start)(void); /* 0 when it can't run here */
+    const char* (*library)(void); /* before the window: the Vulkan library to load, UTF-8, NULL for the system's */
+    int (*start)(void);           /* 0 when it can't run here */
     /* guest memory may have changed since the renderer's caches last checked it: a submission came (on the
        submitting thread), or a stream goes on after a wait (gpu_park, on the GPU thread) that the CPU may have ended
        after writing data. Caches read guest memory again. Any thread */
@@ -52,11 +53,14 @@ typedef struct Renderer {
     /* a GPFIFO submission ran to its end or waits (gpu_park): what the guest may look at now goes to the GPU */
     void (*stream_end)(void);
     void (*release_retire)(u32 id); /* finish this syncpoint's queued releases before its id is reused */
+    /* the game starts a frame, on its thread: waits until the card can take it, and gives its number for present_buffer,
+       0 for none (gpu/vk/reflex.c) */
+    u64 (*frame_start)(void);
     /* presenting a guest framebuffer */
     /* crop: the part shown (left, top, right, bottom), all 0 for the whole buffer */
     /* transform: Android buffer flags, bit 0 horizontal flip and bit 1 vertical flip */
     void (*present_buffer)(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 bhl, u32 fmt, const i32 crop[4],
-                           u32 transform);
+                           u32 transform, u64 frame);
     u64 (*screenshot)(const char* path); /* the hash of the frame it saved */
     /* the window again, its last frame (or black) under the on-screen controls and the game's menu, for when the game
        has shown nothing for a while: the frontend's loop calls it while either shows. NULL when there is no window */
