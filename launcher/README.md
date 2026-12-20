@@ -9,7 +9,7 @@ without WebView2 the old window opens instead, with the same logic.
 - **Play:** one button that always does the next step: Install, then Prepare shaders (once for a graphics card and
   driver, about 3 minutes, the game sits at its title meanwhile), then Play. Progress with time left while it works,
   and the last session's average FPS, 1% low and frame time.
-- **Graphics:** window size and quality, fullscreen, muting, aspect ratio and HUD position, shadows, texture
+- **Graphics:** window size and quality, the upscaler (FSR 3.1 or DLSS), its quality and the sharpening, NVIDIA Reflex, Frame Warp and frame generation, fullscreen, muting, aspect ratio and HUD position, shadows, texture
   filtering, texture detail, highest model detail, film grain, object fade.
 - **Controls:** the controller's button prompts, A/B swap, dead zone and vibration, and the keyboard and mouse: the
   mouse as the camera with its sensitivity, and the keys and mouse buttons of every control, changed by clicking one

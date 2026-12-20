@@ -1,0 +1,450 @@
+<title>B3-Express Launcher</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Italiana&family=Manrope:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a desktop app window. A left rail of five pages; the Play page puts one clock-ring behind the next step.
+   Deliberately single-theme (a night palette), every colour set explicitly. */
+:root {
+  --night: #0e0b15;      /* window ground */
+  --panel: #161120;      /* rail and cards */
+  --raise: #201929;      /* inputs, hovered rows */
+  --line: #33283f;       /* hairlines */
+  --text: #eee8f4;
+  --muted: #a79bb6;
+  --moon: #e2c27e;       /* the accent: moon gold */
+  --moon-ink: #1a1408;   /* text on gold */
+  --violet: #8b5fc4;     /* the second voice: progress, toggles */
+  --ok: #73c99a; --warn: #e6a64c; --bad: #e07070;
+  --display: "Italiana", "Didot", "Bodoni 72", Georgia, serif;
+  --body: "Manrope", "Segoe UI", system-ui, sans-serif;
+  --mono: "IBM Plex Mono", "Cascadia Mono", Consolas, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body { background: var(--night); color: var(--text); font: 15px/1.5 var(--body); }
+button, select, input { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--moon); outline-offset: 2px; }
+
+.app { display: grid; grid-template-columns: 220px 1fr; min-height: 100%; }
+.rail { background: var(--panel); border-right: 1px solid var(--line); display: flex; flex-direction: column; padding: 24px 14px; gap: 28px; }
+.brand { display: flex; flex-direction: column; gap: 2px; padding: 0 10px; }
+.brand b { font: 400 30px/1 var(--display); letter-spacing: .02em; color: var(--text); }
+.brand span { font: 500 11px/1.4 var(--mono); color: var(--muted); letter-spacing: .08em; text-transform: uppercase; }
+.nav { display: flex; flex-direction: column; gap: 4px; }
+.nav a { display: flex; align-items: center; gap: 12px; padding: 10px 12px; border-radius: 8px; color: var(--muted); text-decoration: none; font-weight: 600; }
+.nav a:hover { background: var(--raise); color: var(--text); }
+.nav a[aria-current="page"] { background: var(--raise); color: var(--text); box-shadow: inset 2px 0 0 var(--moon); }
+.nav svg { width: 18px; height: 18px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.6; }
+.nav .badge { margin-left: auto; font: 500 10px/1 var(--mono); color: var(--warn); border: 1px solid currentColor; border-radius: 99px; padding: 3px 6px; }
+.rail-foot { margin-top: auto; padding: 0 10px; font: 400 12px/1.6 var(--mono); color: var(--muted); }
+.rail-foot div { display: flex; justify-content: space-between; gap: 8px; }
+
+main { display: flex; flex-direction: column; min-width: 0; }
+.update { display: flex; align-items: center; gap: 12px; padding: 10px max(24px, env(safe-area-inset-right, 0px)) 10px 24px; background: #241c10; border-bottom: 1px solid #4a3a1c; color: var(--moon); font-weight: 600; font-size: 14px; }
+.update a { color: var(--moon); }
+.update button { margin-left: auto; background: none; border: 0; color: var(--muted); cursor: pointer; }
+.page { flex: 1; padding: 32px max(32px, env(safe-area-inset-right, 0px)) 40px 32px; display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+h1 { font: 400 40px/1.1 var(--display); margin: 0; letter-spacing: .01em; text-wrap: balance; }
+h2 { font: 700 13px/1 var(--body); text-transform: uppercase; letter-spacing: .12em; color: var(--muted); margin: 0; }
+.lede { color: var(--muted); max-width: 62ch; margin: 0; }
+
+/* ---- Play */
+.stage { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 32px; align-items: center; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 36px; overflow: hidden; }
+#clock { position: absolute; right: -140px; top: 50%; translate: 0 -50%; width: 560px; height: 560px; opacity: .55; pointer-events: none; }
+.stage > * { position: relative; }
+.steps { list-style: none; margin: 0 0 24px; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.steps li { display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 13px; color: var(--muted); padding: 6px 12px 6px 8px; border: 1px solid var(--line); border-radius: 99px; background: var(--night); }
+.steps li i { width: 18px; height: 18px; border-radius: 50%; border: 1.5px solid currentColor; display: grid; place-items: center; font-style: normal; font-size: 11px; }
+.steps li.done { color: var(--ok); }
+.steps li.now { color: var(--moon); border-color: #5a4826; }
+.headline { font: 400 46px/1.05 var(--display); margin: 0 0 10px; text-wrap: balance; }
+.what { color: var(--muted); margin: 0 0 24px; max-width: 52ch; }
+.primary { display: inline-flex; align-items: center; gap: 12px; background: var(--moon); color: var(--moon-ink); border: 0; border-radius: 10px; padding: 16px 30px; font-weight: 700; font-size: 17px; letter-spacing: .02em; cursor: pointer; box-shadow: 0 8px 30px -10px #e2c27e88; }
+.primary:hover { filter: brightness(1.06); }
+.primary:disabled { background: var(--raise); color: var(--muted); box-shadow: none; cursor: default; }
+.secondary { background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 9px 16px; font-weight: 600; cursor: pointer; }
+.secondary:hover { border-color: var(--muted); }
+.ghost { background: none; border: 0; color: var(--muted); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; padding: 0; }
+.row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+
+.progress { display: flex; flex-direction: column; gap: 10px; }
+.bar { height: 10px; background: var(--night); border: 1px solid var(--line); border-radius: 99px; overflow: hidden; }
+.bar > div { height: 100%; width: 0; background: linear-gradient(90deg, var(--violet), var(--moon)); border-radius: 99px; transition: width .4s ease; }
+.pmeta { display: flex; justify-content: space-between; gap: 12px; font: 500 13px/1.4 var(--mono); color: var(--muted); font-variant-numeric: tabular-nums; flex-wrap: wrap; }
+.pmeta b { color: var(--text); font-weight: 500; }
+.side { display: flex; flex-direction: column; gap: 12px; }
+.fact { display: flex; justify-content: space-between; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.fact:last-child { border-bottom: 0; }
+.fact span { color: var(--muted); }
+.fact b { font-weight: 600; text-align: right; }
+.fact b.ok { color: var(--ok); } .fact b.warn { color: var(--warn); }
+
+.folder { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin: 0 0 20px; }
+.path { flex: 1 1 280px; min-width: 0; background: var(--night); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; font: 400 13px/1.4 var(--mono); color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.path.empty { color: var(--muted); }
+
+.tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; display: flex; flex-direction: column; gap: 6px; }
+.tile .k { font: 500 12px/1 var(--mono); color: var(--muted); letter-spacing: .06em; text-transform: uppercase; }
+.tile .v { font: 400 28px/1.1 var(--display); }
+.tile .n { font-size: 13px; color: var(--muted); }
+
+/* ---- Options */
+.sections { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 22px; display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.field { display: flex; flex-direction: column; gap: 8px; }
+.field > label, .field > .lab { font-weight: 600; font-size: 14px; }
+.hint { font-size: 13px; color: var(--muted); margin: 0; }
+select { background: var(--raise); border: 1px solid var(--line); border-radius: 8px; padding: 9px 12px; min-width: 0; }
+.seg { display: flex; background: var(--night); border: 1px solid var(--line); border-radius: 9px; padding: 3px; gap: 3px; flex-wrap: wrap; }
+.seg button { flex: 1 1 auto; background: none; border: 0; border-radius: 7px; padding: 8px 10px; font-weight: 600; font-size: 13px; color: var(--muted); cursor: pointer; }
+.seg button[aria-pressed="true"] { background: var(--raise); color: var(--text); box-shadow: inset 0 0 0 1px var(--violet); }
+.switch { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.switch input { appearance: none; width: 42px; height: 24px; border-radius: 99px; background: var(--raise); border: 1px solid var(--line); position: relative; cursor: pointer; flex: none; transition: background .2s; }
+.switch input::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); transition: transform .2s, background .2s; }
+.switch input:checked { background: var(--violet); border-color: var(--violet); }
+.switch input:checked::after { transform: translateX(18px); background: #fff; }
+.savebar { position: sticky; bottom: 0; display: flex; align-items: center; gap: 14px; padding: 14px 0 0; background: linear-gradient(transparent, var(--night) 30%); }
+.status { font-size: 14px; color: var(--muted); }
+.status.ok { color: var(--ok); }
+
+/* ---- lists (saves, mods) */
+.list { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; overflow: hidden; }
+.item { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 16px; align-items: center; padding: 16px 20px; border-bottom: 1px solid var(--line); }
+.item:last-child { border-bottom: 0; }
+.item .t { font-weight: 600; }
+.item .s { font: 400 13px/1.5 var(--mono); color: var(--muted); }
+.example { font: 500 10px/1 var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 99px; padding: 3px 7px; margin-left: 8px; vertical-align: 2px; text-transform: uppercase; letter-spacing: .06em; }
+.notice { display: flex; gap: 14px; align-items: flex-start; background: #1d1626; border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 10px; padding: 14px 18px; font-size: 14px; color: var(--muted); }
+.notice b { color: var(--text); }
+.confirm { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font-size: 14px; color: var(--warn); }
+
+/* ---- prototype controls */
+.proto { margin-top: auto; border-top: 1px dashed var(--line); padding-top: 14px; display: flex; gap: 10px; align-items: center; flex-wrap: wrap; font: 500 12px/1.4 var(--mono); color: var(--muted); }
+.proto button { background: none; border: 1px dashed var(--line); border-radius: 6px; padding: 4px 8px; color: var(--muted); cursor: pointer; }
+.proto button[aria-pressed="true"] { color: var(--moon); border-color: var(--moon); }
+
+@media (max-width: 900px) {
+  .stage { grid-template-columns: 1fr; }
+  #clock { right: -220px; opacity: .3; }
+  .sections, .tiles { grid-template-columns: 1fr; }
+}
+@media (max-width: 680px) {
+  .app { grid-template-columns: 1fr; }
+  .rail { flex-direction: row; flex-wrap: wrap; align-items: center; padding: 12px max(16px, env(safe-area-inset-right, 0px)) 12px max(16px, env(safe-area-inset-left, 0px)); gap: 10px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .brand b { font-size: 24px; }
+  .brand span, .rail-foot { display: none; }
+  .nav { flex-direction: row; flex-wrap: wrap; gap: 2px; width: 100%; }
+  .nav a { padding: 8px 10px; font-size: 13px; }
+  .nav a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--moon); }
+  .nav svg { display: none; }
+  .page { padding: 20px max(16px, env(safe-area-inset-right, 0px)) 28px max(16px, env(safe-area-inset-left, 0px)); }
+  .update { padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)); }
+  .stage { padding: 22px; }
+  .headline { font-size: 34px; }
+  h1 { font-size: 32px; }
+}
+@media (prefers-reduced-motion: reduce) { .bar > div { transition: none; } }
+</style>
+
+<div class="app">
+  <aside class="rail">
+    <div class="brand"><b>B3-Express</b><span>Bayonetta 3 · v1.2.0</span></div>
+    <nav class="nav" aria-label="Pages">
+      <a href="#play" data-page="play"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 8.5v7l5.5-3.5z"/></svg>Play</a>
+      <a href="#options" data-page="options"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/></svg>Options</a>
+      <a href="#saves" data-page="saves"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 4v5h7V4M8 20v-6h8v6"/></svg>Saves</a>
+      <a href="#mods" data-page="mods"><svg viewBox="0 0 24 24"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>Mods<span class="badge">soon</span></a>
+      <a href="#help" data-page="help"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.3 2.4c-.5.2-.8.6-.8 1.1V14M12 17.2v.3"/></svg>Help</a>
+    </nav>
+    <div class="rail-foot">
+      <div><span>Launcher</span><span>0.2.0</span></div>
+      <div><span>GPU</span><span>RTX 3080</span></div>
+    </div>
+  </aside>
+
+  <main>
+    <div class="update" id="update" role="status">
+      <span>B3-Express 0.2.1 is out.</span><a href="https://github.com/LuvAbyss/B3-Express/releases" target="_blank" rel="noopener">See what's new</a>
+      <button type="button" id="update-close" aria-label="Hide this notice">Later</button>
+    </div>
+
+    <!-- ===== Play ===== -->
+    <section class="page" data-view="play" aria-labelledby="play-h">
+      <h1 id="play-h" hidden>Play</h1>
+      <div class="stage">
+        <canvas id="clock" aria-hidden="true"></canvas>
+        <div>
+          <ol class="steps" id="steps" aria-label="Setup steps">
+            <li data-step="install"><i>1</i>Install</li>
+            <li data-step="prepare"><i>2</i>Prepare shaders</li>
+            <li data-step="play"><i>3</i>Play</li>
+          </ol>
+          <p class="headline" id="headline">Ready when you are.</p>
+          <p class="what" id="what"></p>
+          <div class="folder" id="folder" hidden>
+            <div class="path empty" id="path">No folder chosen</div>
+            <button class="secondary" type="button" id="browse">Choose folder</button>
+          </div>
+          <div class="progress" id="progress" hidden>
+            <div class="bar" role="progressbar" aria-labelledby="ptask" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><div id="fill"></div></div>
+            <div class="pmeta"><span id="ptask">Working</span><span><b id="ppct">0%</b> · <span id="peta">about 3 min left</span></span></div>
+          </div>
+          <div class="row" style="margin-top:24px">
+            <button class="primary" type="button" id="go">Play</button>
+            <button class="ghost" type="button" id="cancel" hidden>Stop</button>
+          </div>
+        </div>
+        <div class="side" aria-label="This installation">
+          <div class="fact"><span>Game</span><b id="f-game">Not installed</b></div>
+          <div class="fact"><span>Game code</span><b id="f-code">Not compiled</b></div>
+          <div class="fact"><span>Shaders</span><b id="f-shaders">Not prepared</b></div>
+          <div class="fact"><span>Last played</span><b id="f-last">Never</b></div>
+        </div>
+      </div>
+      <div class="tiles" aria-label="Last session">
+        <div class="tile"><span class="k">Average</span><span class="v">58.9 FPS</span><span class="n">your last session, 56 min</span></div>
+        <div class="tile"><span class="k">1% low</span><span class="v">47.6 FPS</span><span class="n">typical 10-second stretch</span></div>
+        <div class="tile"><span class="k">Frame time</span><span class="v">16.75 ms</span><span class="n">median, 19.5 ms at p99</span></div>
+      </div>
+      <div class="proto" aria-label="Prototype controls">Prototype, jump to a state:
+        <button type="button" data-state="fresh">New player</button>
+        <button type="button" data-state="installed">Installed, not prepared</button>
+        <button type="button" data-state="ready">Ready to play</button>
+        <button type="button" data-state="driver">New GPU driver</button>
+      </div>
+    </section>
+
+    <!-- ===== Options ===== -->
+    <section class="page" data-view="options" aria-labelledby="opt-h" hidden>
+      <div><h1 id="opt-h">Options</h1><p class="lede">Changes apply the next time the game starts.</p></div>
+      <div class="sections">
+        <div class="card">
+          <h2>Display</h2>
+          <div class="field">
+            <label for="o-screen">Window size</label>
+            <div class="row"><select id="o-screen"><option>1600 x 900</option><option>1920 x 1080</option><option selected>2560 x 1440</option><option>3840 x 2160</option></select><button class="secondary" type="button" id="o-myscreen">Use my screen</button></div>
+          </div>
+          <div class="field">
+            <span class="lab" id="o-quality-l">Quality</span>
+            <div class="seg" role="group" aria-labelledby="o-quality-l" data-seg="quality">
+              <button type="button" aria-pressed="true" data-v="Smooth 60">Smooth 60</button><button type="button" aria-pressed="false" data-v="Balanced">Balanced</button><button type="button" aria-pressed="false" data-v="Sharp">Sharp</button>
+            </div>
+            <p class="hint" id="o-quality-h">Recommended. The 3D is drawn at the console's size and upscaled with FSR 1. The HUD stays sharp.</p>
+          </div>
+          <div class="switch"><label for="o-full">Start in fullscreen</label><input type="checkbox" id="o-full" checked></div>
+          <div class="switch"><label for="o-shadows">Shadows</label><input type="checkbox" id="o-shadows" checked></div>
+          <div class="field">
+            <label for="o-aniso">Texture filtering</label>
+            <select id="o-aniso"><option value="0" selected>As the game asks</option><option>2x</option><option>4x</option><option>8x</option><option>16x</option></select>
+          </div>
+          <div class="field">
+            <span class="lab" id="o-fade-l">Object fade</span>
+            <div class="seg" role="group" aria-labelledby="o-fade-l" data-seg="fade">
+              <button type="button" aria-pressed="false" data-v="Game">Game</button><button type="button" aria-pressed="false" data-v="Off">Off</button><button type="button" aria-pressed="false" data-v="Even pattern">Even pattern</button><button type="button" aria-pressed="true" data-v="Transparent">Transparent</button>
+            </div>
+            <p class="hint" id="o-fade-h">Objects between the camera and Bayonetta fade smoothly instead of dithering.</p>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Controller</h2>
+          <div class="field">
+            <span class="lab" id="o-prompts-l">Button prompts</span>
+            <div class="seg" role="group" aria-labelledby="o-prompts-l" data-seg="prompts">
+              <button type="button" aria-pressed="true">Auto</button><button type="button" aria-pressed="false">Switch</button><button type="button" aria-pressed="false">PlayStation</button><button type="button" aria-pressed="false">Xbox</button>
+            </div>
+            <p class="hint">Auto shows the buttons of the controller you use.</p>
+          </div>
+          <div class="switch"><label for="o-swap">Swap A and B</label><input type="checkbox" id="o-swap"></div>
+          <div class="field">
+            <label for="o-dead">Stick dead zone</label>
+            <select id="o-dead"><option>10%</option><option selected>15%</option><option>20%</option><option>25%</option><option>30%</option></select>
+          </div>
+          <div class="field">
+            <label for="o-rumble">Vibration</label>
+            <select id="o-rumble"><option>Off</option><option>25%</option><option>50%</option><option>75%</option><option selected>100%</option></select>
+          </div>
+          <h2 style="margin-top:8px">Sound</h2>
+          <div class="switch"><label for="o-mute">Mute when the game isn't the active window</label><input type="checkbox" id="o-mute" checked></div>
+        </div>
+      </div>
+      <div class="savebar"><button class="primary" type="button" id="save" disabled>Save options</button><span class="status" id="save-s" role="status">No changes</span></div>
+    </section>
+
+    <!-- ===== Saves ===== -->
+    <section class="page" data-view="saves" aria-labelledby="sv-h" hidden>
+      <div><h1 id="sv-h">Saves</h1><p class="lede">Back up your progress before trying a new version or a mod. Backups stay on this PC, in the launcher's <span style="font-family:var(--mono)">backups</span> folder.</p></div>
+      <div class="row"><button class="primary" type="button" id="backup">Back up now</button><span class="status" id="backup-s" role="status"></span></div>
+      <div class="list" id="backups">
+        <div class="item"><div><div class="t">6 Nov 2026, 17:02<span class="example">example</span></div><div class="s">before 0.1.7 · 1.2 MB · chapter 12</div></div><div class="row"><button class="secondary" type="button" data-restore>Restore</button></div></div>
+        <div class="item"><div><div class="t">4 Nov 2026, 21:40<span class="example">example</span></div><div class="s">made by hand · 1.1 MB · chapter 11</div></div><div class="row"><button class="secondary" type="button" data-restore>Restore</button></div></div>
+      </div>
+      <p class="hint">Restoring replaces the current save. The current one is backed up first, so nothing is lost. Close the game before restoring.</p>
+    </section>
+
+    <!-- ===== Mods ===== -->
+    <section class="page" data-view="mods" aria-labelledby="md-h" hidden>
+      <div><h1 id="md-h">Mods</h1><p class="lede">Mods replace game files without touching your installed copy. Turn one off to go back to the original files.</p></div>
+      <div class="notice"><span>⚠</span><div><b>Coming with the next runtime.</b> The game can't load mods yet. This page shows how they will be managed once it can: folders in <span style="font-family:var(--mono)">mods</span>, each holding replacement game files.</div></div>
+      <div class="list">
+        <div class="item"><div><div class="t">Example texture pack<span class="example">example</span></div><div class="s">mods/example-textures · 214 files · 380 MB</div></div><div class="switch"><input type="checkbox" id="m1" aria-label="Enable Example texture pack" checked disabled></div></div>
+        <div class="item"><div><div class="t">Example costume<span class="example">example</span></div><div class="s">mods/example-costume · 12 files · 41 MB</div></div><div class="switch"><input type="checkbox" id="m2" aria-label="Enable Example costume" disabled></div></div>
+      </div>
+      <div class="row"><button class="secondary" type="button" disabled>Open the mods folder</button></div>
+    </section>
+
+    <!-- ===== Help ===== -->
+    <section class="page" data-view="help" aria-labelledby="hp-h" hidden>
+      <div><h1 id="hp-h">Help</h1><p class="lede">Something wrong? A bug report with your log helps most.</p></div>
+      <div class="sections">
+        <div class="card">
+          <h2>Report a problem</h2>
+          <p class="hint">Makes one zip with the game's log, your options and your PC's graphics card and driver. It holds no game files and no saves.</p>
+          <div class="row"><button class="primary" type="button" id="export">Make a bug report</button></div>
+          <div class="path empty" id="export-path" aria-live="polite">No report made yet</div>
+          <p class="hint">Then attach it to an issue at <span style="font-family:var(--mono);color:var(--text)">github.com/LuvAbyss/B3-Express/issues</span></p>
+          <div class="row"><a class="secondary" href="https://github.com/LuvAbyss/B3-Express/issues" target="_blank" rel="noopener" style="text-decoration:none">Open GitHub issues</a><button class="secondary" type="button">Open the log folder</button></div>
+        </div>
+        <div class="card">
+          <h2>Updates</h2>
+          <div class="fact"><span>This version</span><b>0.2.0</b></div>
+          <div class="fact"><span>Newest</span><b class="warn" id="newest">0.2.1</b></div>
+          <div class="row"><button class="secondary" type="button" id="check">Check again</button><span class="status" id="check-s" role="status">Checked today at 18:20</span></div>
+          <p class="hint">The launcher only checks and links to the release page. Updating means unzipping the new version and running Install again.</p>
+          <h2 style="margin-top:8px">Shaders</h2>
+          <p class="hint">Prepared shaders are kept for your graphics card and driver. Prepare them again if the game stutters more than before.</p>
+          <div class="row"><button class="secondary" type="button" id="reprep">Prepare shaders again</button></div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+(function () {
+  const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+  const pages = ['play', 'options', 'saves', 'mods', 'help'];
+  function route() {
+    const p = pages.includes(location.hash.slice(1)) ? location.hash.slice(1) : 'play';
+    $$('[data-view]').forEach(v => v.hidden = v.dataset.view !== p);
+    $$('.nav a').forEach(a => a.toggleAttribute('aria-current', a.dataset.page === p) || (a.dataset.page === p && a.setAttribute('aria-current', 'page')));
+    $$('.nav a').forEach(a => a.dataset.page === p ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
+  }
+  addEventListener('hashchange', route); route();
+  $('#update-close').onclick = () => $('#update').hidden = true;
+
+  /* ---- Play: one button always does the next step */
+  const S = {
+    fresh: { step: 'install', head: 'Install Bayonetta 3', what: 'Choose your extracted copy of the game: the folder that holds both exefs and romfs, updated to v1.2.0. The launcher checks it, copies it and compiles the game code for this PC.', go: 'Install', folder: true, facts: ['Not installed', 'Not compiled', 'Not prepared', 'Never'] },
+    installed: { step: 'prepare', head: 'One more step', what: 'Shaders are prepared once for your graphics card, so the game doesn\'t stutter while it compiles them during play. It takes about 3 minutes.', go: 'Prepare shaders', facts: ['v1.2.0 ✓', 'Compiled ✓', 'Not prepared', 'Never'] },
+    ready: { step: 'play', head: 'Ready when you are.', what: 'Everything is prepared for your RTX 3080. Options and saves are on the left.', go: 'Play', facts: ['v1.2.0 ✓', 'Compiled ✓', 'Prepared ✓', 'Today, 17:58'] },
+    driver: { step: 'prepare', head: 'Your graphics driver changed', what: 'Shaders are prepared again for the new driver, about 3 minutes. You can also play now and let them compile while you play, with some stutter at first.', go: 'Prepare shaders', alt: 'Play now', facts: ['v1.2.0 ✓', 'Compiled ✓', 'For the old driver', 'Today, 17:58'] },
+  };
+  let state = 'fresh', folder = '', timer = null;
+  const order = ['install', 'prepare', 'play'];
+  function show(name) {
+    state = name; const s = S[name];
+    clearInterval(timer); timer = null;
+    $$('#steps li').forEach(li => {
+      const i = order.indexOf(li.dataset.step), now = order.indexOf(s.step);
+      li.className = i < now ? 'done' : i === now ? 'now' : '';
+      li.querySelector('i').textContent = i < now ? '✓' : i + 1;
+    });
+    $('#headline').textContent = s.head; $('#what').textContent = s.what;
+    $('#folder').hidden = !s.folder; $('#progress').hidden = true; $('#cancel').hidden = !s.alt;
+    $('#cancel').textContent = s.alt || 'Stop';
+    $('#go').textContent = s.go; $('#go').disabled = s.folder && !folder;
+    const f = s.facts; $('#f-game').textContent = f[0]; $('#f-code').textContent = f[1]; $('#f-shaders').textContent = f[2]; $('#f-last').textContent = f[3];
+    $('#f-game').className = f[0].includes('✓') ? 'ok' : ''; $('#f-code').className = f[1].includes('✓') ? 'ok' : '';
+    $('#f-shaders').className = f[2].includes('✓') ? 'ok' : f[2].includes('old') ? 'warn' : '';
+    $$('.proto button').forEach(b => b.setAttribute('aria-pressed', b.dataset.state === name));
+  }
+  function run(tasks, done) { /* simulated work: tasks of [label, seconds]; real time is shown, run here 30x faster */
+    const total = tasks.reduce((a, t) => a + t[1], 0); let t = 0;
+    $('#progress').hidden = false; $('#go').disabled = true; $('#folder').hidden = true;
+    $('#cancel').hidden = false; $('#cancel').textContent = 'Stop';
+    timer = setInterval(() => {
+      t = Math.min(total, t + total / 120);
+      let acc = 0, label = tasks[0][0];
+      for (const [l, d] of tasks) { if (t < acc + d) { label = l; break; } acc += d; label = l; }
+      const pct = Math.round(t / total * 100), left = Math.max(0, total - t);
+      $('#fill').style.width = pct + '%'; $('.bar').setAttribute('aria-valuenow', pct);
+      $('#ppct').textContent = pct + '%'; $('#ptask').textContent = label;
+      $('#peta').textContent = left > 90 ? 'about ' + Math.ceil(left / 60) + ' min left' : left > 5 ? 'about ' + Math.ceil(left / 5) * 5 + ' s left' : 'almost done';
+      if (t >= total) { clearInterval(timer); timer = null; done(); }
+    }, 50);
+  }
+  $('#browse').onclick = () => { folder = 'D:\\Games\\Bayonetta 3 (1.2.0)'; $('#path').textContent = folder; $('#path').classList.remove('empty'); $('#go').disabled = false; };
+  $('#go').onclick = () => {
+    if (state === 'fresh') run([['Checking your copy against v1.2.0 · 12,438 files', 25], ['Copying the game files · 14.6 GB', 60], ['Compiling the game code for this PC', 120]], () => show('installed'));
+    else if (state === 'installed' || state === 'driver') run([['Preparing shaders · 7,838 stages for your RTX 3080', 180]], () => show('ready'));
+    else { $('#headline').textContent = 'Bayonetta 3 is running'; $('#what').textContent = 'The launcher stays out of the way and comes back when the game closes.'; $('#go').disabled = true; setTimeout(() => show('ready'), 2500); }
+  };
+  $('#cancel').onclick = () => { if (timer) { clearInterval(timer); timer = null; show(state); } else if (state === 'driver') { $('#go').click.call(null); show('ready'); $('#go').click(); } };
+  $$('.proto button').forEach(b => b.onclick = () => { folder = ''; $('#path').textContent = 'No folder chosen'; $('#path').classList.add('empty'); show(b.dataset.state); });
+  show('fresh');
+
+  /* ---- Options */
+  const help = { quality: { 'Smooth 60': 'Recommended. The 3D is drawn at the console\'s size and upscaled with FSR 1. The HUD stays sharp.', 'Balanced': 'The 3D is drawn a quarter larger than the console\'s and upscaled. Sharper, a little more GPU.', 'Sharp': 'The 3D is drawn at your window\'s full size. The sharpest, and the most GPU.' },
+    fade: { 'Game': 'As the console: objects in the way dither out.', 'Off': 'Objects in the way stay solid.', 'Even pattern': 'A finer, even dither that shimmers less.', 'Transparent': 'Objects between the camera and Bayonetta fade smoothly instead of dithering.' } };
+  function dirty() { $('#save').disabled = false; $('#save-s').textContent = 'Unsaved changes'; $('#save-s').className = 'status'; }
+  $$('.seg').forEach(g => g.addEventListener('click', e => {
+    const b = e.target.closest('button'); if (!b) return;
+    $$('button', g).forEach(x => x.setAttribute('aria-pressed', x === b));
+    const h = help[g.dataset.seg]; if (h) $('#o-' + g.dataset.seg + '-h').textContent = h[b.dataset.v];
+    dirty();
+  }));
+  $$('[data-view="options"] input, [data-view="options"] select').forEach(i => i.addEventListener('change', dirty));
+  $('#o-myscreen').onclick = () => { $('#o-screen').value = '2560 x 1440'; dirty(); };
+  $('#save').onclick = () => { $('#save').disabled = true; $('#save-s').textContent = 'Saved. They apply the next time the game starts.'; $('#save-s').className = 'status ok'; };
+
+  /* ---- Saves */
+  $('#backup').onclick = () => {
+    const d = new Date(), t = d.toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    const el = document.createElement('div'); el.className = 'item';
+    el.innerHTML = '<div><div class="t"></div><div class="s">made by hand · 1.2 MB · chapter 12</div></div><div class="row"><button class="secondary" type="button" data-restore>Restore</button></div>';
+    el.querySelector('.t').textContent = t; $('#backups').prepend(el);
+    $('#backup-s').textContent = 'Backed up.'; $('#backup-s').className = 'status ok';
+  };
+  $('#backups').addEventListener('click', e => {
+    const b = e.target.closest('[data-restore]'); if (!b) return;
+    const row = b.parentElement;
+    row.innerHTML = '<span class="confirm">Replace the current save?</span><button class="primary" type="button" data-yes style="padding:9px 16px;font-size:14px">Restore</button><button class="ghost" type="button" data-no>Cancel</button>';
+    row.querySelector('[data-no]').onclick = () => row.innerHTML = '<button class="secondary" type="button" data-restore>Restore</button>';
+    row.querySelector('[data-yes]').onclick = () => row.innerHTML = '<span class="status ok">Restored. The old save was backed up first.</span>';
+  });
+
+  /* ---- Help */
+  $('#export').onclick = () => { $('#export-path').textContent = 'Saved: B3-Express\\reports\\report-2026-11-06-1821.zip · 184 KB'; $('#export-path').classList.remove('empty'); };
+  $('#check').onclick = () => { $('#check-s').textContent = 'Checked just now'; };
+  $('#reprep').onclick = () => { location.hash = '#play'; show('installed'); };
+
+  /* ---- the clock-ring: thin gold rings turning slowly, a nod to the clockwork of the witches' world */
+  const c = $('#clock'), g = c.getContext('2d'), still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  function size() { const r = devicePixelRatio || 1; c.width = 560 * r; c.height = 560 * r; g.setTransform(r, 0, 0, r, 0, 0); }
+  size();
+  function draw(t) {
+    g.clearRect(0, 0, 560, 560); g.save(); g.translate(280, 280);
+    const rings = [[250, 72, 0.012, 0.9], [205, 48, -0.02, 0.7], [160, 24, 0.03, 0.55], [118, 12, -0.05, 0.45]];
+    for (const [r, n, sp, a] of rings) {
+      g.strokeStyle = `rgba(226,194,126,${a * 0.5})`; g.lineWidth = 1;
+      g.beginPath(); g.arc(0, 0, r, 0, Math.PI * 2); g.stroke();
+      g.save(); g.rotate(t * sp);
+      for (let i = 0; i < n; i++) {
+        const ang = i / n * Math.PI * 2, long = i % (n / 12) === 0;
+        g.strokeStyle = `rgba(226,194,126,${a * (long ? 0.9 : 0.45)})`;
+        g.beginPath(); g.moveTo(Math.cos(ang) * (r - (long ? 14 : 6)), Math.sin(ang) * (r - (long ? 14 : 6))); g.lineTo(Math.cos(ang) * r, Math.sin(ang) * r); g.stroke();
+      }
+      g.restore();
+    }
+    g.strokeStyle = 'rgba(139,95,196,0.6)'; g.lineWidth = 2; /* the hands */
+    g.save(); g.rotate(t * 0.08); g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -150); g.stroke(); g.restore();
+    g.save(); g.rotate(t * 0.011 + 2); g.beginPath(); g.moveTo(0, 0); g.lineTo(0, -95); g.stroke(); g.restore();
+    g.fillStyle = 'rgba(226,194,126,0.8)'; g.beginPath(); g.arc(0, 0, 4, 0, Math.PI * 2); g.fill();
+    g.restore();
+  }
+  if (still) draw(0); else (function loop(ms) { draw(ms / 1000); requestAnimationFrame(loop); })(0);
+})();
+</script>

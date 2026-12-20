@@ -438,11 +438,11 @@ def can_prepare():
 
 
 def scaled_mode(text):
-    """As the game's rp_scaling: drawn above the console's size, through FSR, or wider than 16:9 (aspect_ratio). Shaders
+    """As the game's rp_scaling: drawn above the console's size, through an upscaler, or wider than 16:9 (aspect_ratio). Shaders
     differ between the two"""
     aspect = to_float(ini_get(text, 'aspect_ratio', '0'), 0.0)
     return to_float(ini_get(text, 'resolution', '1'), 1.0) != 1.0 or to_float(ini_get(text, 'fsr', '0'), 0.0) > 1.0 \
-        or (16 / 9 + 0.001 < aspect <= 4.0)
+        or ini_get(text, 'upscaler', '0') in ('1', '2') or (16 / 9 + 0.001 < aspect <= 4.0)
 
 
 def launch_command():
@@ -511,9 +511,15 @@ BACKUPS = ROOT / 'backups'
 REPORTS = ROOT / 'reports'
 REPO = 'LuvAbyss/B3-Express'
 FLAGS = (('fullscreen', '1'), ('shadows', '1'), ('mute_unfocused', '1'), ('gamepad_swap_ab', '0'), ('model_lod', '0'),
-         ('film_grain', '1'))
+         ('film_grain', '1'), ('reflex', '0'), ('frame_warp', '0'))
 ASPECTS = ('0', '1.6', '2.3333', '3.5556')  # aspect_ratio the Options page offers: 16:9 as made, 16:10, 21:9, 32:9
 LOD_BIASES = ('0', '-0.5', '-1')  # texture_lod_bias the Options page offers: the game's, sharper, sharpest
+SHARPNESS = ('0', '0.2', '1', '2')  # fsr_sharpness the Options page offers, for every upscaler: 0 the sharpest
+UPSCALERS = ('0', '1', '2')  # upscaler: off, FSR 3.1, DLSS
+UPSCALER_MODES = ('0', '1', '2', '3', '4')  # native, quality, balanced, performance, ultra performance
+FRAME_GENERATION = ('0', '1', '2', '3', '4', '5')  # frames DLSS makes for each of the game's: off, 2x to 6x
+FRAMEGEN_FILES = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'NvLowLatencyVk.dll',
+                  'nvngx_dlssg.dll')  # as the runtime's framegen.c asks for them
 
 
 # The keyboard's and mouse's controls, as the runtime's [Keyboard and mouse] section has them: the key, what the
@@ -562,6 +568,11 @@ def launcher_version():
         return 'dev'
 
 
+def framegen_files(folder):
+    """What the player put beside the game for frame generation: NVIDIA's files still missing, and whether an unlocker is there"""
+    return {'missing': [n for n in FRAMEGEN_FILES if not (folder / n).is_file()], 'unlocker': (folder / 'MFGUnlocker.dll').is_file()}
+
+
 def options_read(text):
     """Every option the launcher shows, as the settings file has it, with the names its pages use"""
     res = to_float(ini_get(text, 'resolution', '1'), 1)
@@ -569,6 +580,9 @@ def options_read(text):
     return {'screen': screen_of(res), 'quality': quality_of(res, fsr),
             **{key: ini_get(text, key, default) == '1' for key, default in FLAGS},
             'anisotropy': ini_get(text, 'anisotropy', '0'), 'lod_bias': ini_get(text, 'texture_lod_bias', '0'),
+            'upscaler': ini_get(text, 'upscaler', '0'), 'upscaler_mode': ini_get(text, 'upscaler_mode', '1'),
+            'frame_generation': ini_get(text, 'frame_generation', '0'),
+            'sharpness': f"{to_float(ini_get(text, 'fsr_sharpness', '0.2'), 0.2):g}",
             'aspect': ini_get(text, 'aspect_ratio', '0'), 'hud': ini_get(text, 'hud_area', '0'),
             'fade': dict((v, n) for n, v in FADES).get(ini_get(text, 'dither', '3'), FADES[3][0]),
             'prompts': dict((v, n) for n, v in PROMPTS).get(ini_get(text, 'button_prompts', '0'), PROMPTS[0][0]),
@@ -593,8 +607,17 @@ def options_apply(text, o):
     if o['anisotropy'] not in ('0', '2', '4', '8', '16') or o['deadzone'] not in ('10', '15', '20', '25', '30') \
             or o['rumble'] not in ('0', '25', '50', '75', '100'):
         raise ValueError('an option has a value the launcher doesn\'t offer')
-    if o['lod_bias'] not in LOD_BIASES or o['aspect'] not in ASPECTS or o['hud'] not in ('0', '1'):
+    if o['lod_bias'] not in LOD_BIASES or o['aspect'] not in ASPECTS or o['hud'] not in ('0', '1') \
+            or o['upscaler'] not in UPSCALERS or o['upscaler_mode'] not in UPSCALER_MODES \
+            or o['frame_generation'] not in FRAME_GENERATION:
         raise ValueError('an option has a value the launcher doesn\'t offer')
+    if o['sharpness'] != options_read(text)['sharpness']:  # one set by hand stays
+        if o['sharpness'] not in SHARPNESS:
+            raise ValueError('an option has a value the launcher doesn\'t offer')
+        text = ini_set(text, 'fsr_sharpness', o['sharpness'], 'resolution')
+    text = ini_set(text, 'upscaler', o['upscaler'], 'resolution')
+    text = ini_set(text, 'upscaler_mode', o['upscaler_mode'], 'upscaler')
+    text = ini_set(text, 'frame_generation', o['frame_generation'], 'upscaler_mode')
     text = ini_set(text, 'anisotropy', o['anisotropy'], 'vsync')
     text = ini_set(text, 'texture_lod_bias', o['lod_bias'], 'anisotropy')
     text = ini_set(text, 'aspect_ratio', o['aspect'], 'resolution')

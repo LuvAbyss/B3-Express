@@ -325,11 +325,32 @@ assert o['fps90'] is False and L.ini_get(t, 'frame_rate') == '60'
 assert L.ini_get(L.options_apply(t, dict(o2, fps90=True)), 'frame_rate') == '90'
 assert L.ini_get(L.options_apply('frame_rate=120\r\n' + t, dict(o2, fps90=True)), 'frame_rate') == '120'
 assert L.options_read('frame_rate=90\r\n')['fps90'] is True
+# the upscaler: off when not set; the sharpening is the game's 0.2 then, and one set by hand stays
+assert o['upscaler'] == '0' and o['upscaler_mode'] == '1' and o['sharpness'] == '0.2' and 'fsr_sharpness' not in again, o
+fsr = L.options_apply(GAME_INI, dict(o, upscaler='2', upscaler_mode='3', sharpness='1'))
+assert L.ini_get(fsr, 'upscaler') == '2' and L.ini_get(fsr, 'upscaler_mode') == '3' and L.ini_get(fsr, 'fsr_sharpness') == '1' and L.ini_get(fsr, 'fsr') == '1.6', repr(fsr)
+hand = L.options_apply('docked=1\r\nfsr_sharpness=0.55\r\n' + GAME_INI, o | {'sharpness': '0.55'})
+assert L.ini_get(hand, 'fsr_sharpness') == '0.55' and L.options_read(hand)['sharpness'] == '0.55'
+# Reflex and Frame Warp: off when not set
+assert o['reflex'] is False and o['frame_warp'] is False and L.ini_get(again, 'reflex', '0') == '0'
+nv = L.options_apply(GAME_INI, dict(o, reflex=True, frame_warp=True))
+assert L.ini_get(nv, 'reflex') == '1' and L.ini_get(nv, 'frame_warp') == '1' and L.options_read(nv)['reflex'] is True
+# frame generation: off when not set
+assert o['frame_generation'] == '0'
+assert L.ini_get(L.options_apply(GAME_INI, dict(o, frame_generation='3')), 'frame_generation') == '3'
+with tempfile.TemporaryDirectory() as d:  # its files in the game folder
+    for n in L.FRAMEGEN_FILES[1:]:
+        (Path(d) / n).touch()
+    assert L.framegen_files(Path(d)) == {'missing': ['sl.interposer.dll'], 'unlocker': False}
+    for n in ('sl.interposer.dll', 'MFGUnlocker.dll'):
+        (Path(d) / n).touch()
+    assert L.framegen_files(Path(d)) == {'missing': [], 'unlocker': True}
 # wider than 16:9 the scene is drawn wider (prepared shaders for scaling); 16:10 and 16:9 aren't
 assert L.scaled_mode('resolution=1\r\naspect_ratio=2.3333\r\n') and not L.scaled_mode('resolution=1\r\naspect_ratio=1.6\r\n')
-assert not L.scaled_mode('resolution=1\r\naspect_ratio=0\r\n')
+assert not L.scaled_mode('resolution=1\r\naspect_ratio=0\r\n') and L.scaled_mode('resolution=1\r\nupscaler=1\r\n')
 assert L.ini_get(t, 'texture_lod_bias') == '-1' and L.ini_get(t, 'model_lod') == '1' and L.ini_get(t, 'film_grain') == '0'
-for bad in ({'anisotropy': '3'}, {'deadzone': '99'}, {'rumble': '-1'}, {'lod_bias': '-3'}, {'aspect': '2.0'}, {'hud': '2'}):
+for bad in ({'anisotropy': '3'}, {'deadzone': '99'}, {'rumble': '-1'}, {'lod_bias': '-3'}, {'aspect': '2.0'}, {'hud': '2'},
+            {'sharpness': '3'}, {'upscaler': '3'}, {'upscaler_mode': '5'}, {'frame_generation': '6'}):
     try:
         L.options_apply(GAME_INI, dict(o, **bad))
         raise SystemExit(f'{bad} must be refused')

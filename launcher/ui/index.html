@@ -266,7 +266,30 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
             </div>
             <p class="hint" id="o-quality-h"></p>
           </div>
+          <div class="field">
+            <label for="o-upscaler">Upscaler <span class="example">experimental</span></label>
+            <select id="o-upscaler" data-o="upscaler"><option value="0">Off</option><option value="1">AMD FSR 3.1</option><option value="2">NVIDIA DLSS</option></select>
+            <p class="hint">Smooths jagged edges and shimmer over several frames. Fast movement can leave faint trails. DLSS needs an RTX card and your own nvngx_dlss.dll in the folder of Bayo3_120.exe, without them the game uses FSR 3.1.</p>
+          </div>
+          <div class="field">
+            <label for="o-upmode">Upscaler quality</label>
+            <select id="o-upmode" data-o="upscaler_mode"><option value="0">Native, the sharpest</option><option value="1">Quality</option><option value="2">Balanced</option><option value="3">Performance</option><option value="4">Ultra performance</option></select>
+            <p class="hint">How small the 3D picture is drawn before it's upscaled to the window size. With an upscaler on, this takes the place of Quality above.</p>
+          </div>
+          <div class="field">
+            <label for="o-sharpness">Sharpening</label>
+            <select id="o-sharpness" data-o="sharpness"><option value="0">Strongest</option><option value="0.2">Strong, the default</option><option value="1">Medium</option><option value="2">Soft</option></select>
+            <p class="hint">How crisp the picture is with an upscaler on, or with a quality upscaled with FSR 1. Without either it does nothing.</p>
+          </div>
+          <div class="field">
+            <label for="o-framegen">NVIDIA frame generation <span class="example">experimental</span></label>
+            <select id="o-framegen" data-o="frame_generation"><option value="0">Off</option><option value="1">2x</option><option value="2">3x</option><option value="3">4x</option><option value="4">5x</option><option value="5">6x</option></select>
+            <p class="hint">DLSS makes frames between the game's own, so motion looks smoother on a fast screen. The controls don't get faster. Needs an upscaler on, NVIDIA's Streamline files in the folder of Bayo3_120.exe and a card NVIDIA allows it on: RTX 40 for 2x, RTX 50 for more. It turns Reflex on, and works only while the game is the active window.</p>
+            <p class="hint" id="o-framegen-s" role="status"></p>
+          </div>
           <div class="switch"><label for="o-fps90">90 FPS <span class="example">experimental</span><span class="hint" style="display:block;font-weight:400">Play, menus and cutscenes at 90 frames a second instead of the console's 60. Needs a strong PC and a screen of 90 Hz or more; heavy fights can still dip.</span></label><input type="checkbox" id="o-fps90" data-o="fps90"></div>
+          <div class="switch"><label for="o-reflex">NVIDIA Reflex<span class="hint" style="display:block;font-weight:400">Less time between your controls and the picture, most of all when the graphics card is at its limit. GeForce 900 or newer.</span></label><input type="checkbox" id="o-reflex" data-o="reflex"></div>
+          <div class="switch"><label for="o-warp">NVIDIA Frame Warp <span class="example">experimental</span><span class="hint" style="display:block;font-weight:400">Turns each finished picture by your latest mouse motion. For the mouse camera only, a controller gets nothing from it. Needs an upscaler on, an RTX card and your own nvngx_latewarp.dll in the folder of Bayo3_120.exe.</span></label><input type="checkbox" id="o-warp" data-o="frame_warp"></div>
           <div class="switch"><label for="o-fullscreen">Start in fullscreen</label><input type="checkbox" id="o-fullscreen" data-o="fullscreen"></div>
           <div class="switch"><label for="o-mute">Mute when the game isn't the active window</label><input type="checkbox" id="o-mute" data-o="mute_unfocused"></div>
           <div class="field">
@@ -530,7 +553,15 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
   };
 
   /* ---- Options */
-  let opts = null, helps = {};
+  let opts = null, helps = {}, framegen = null;
+  /* what the game folder has for frame generation, and what still keeps it off */
+  function framegenNote() {
+    const on = opts.frame_generation !== '0', m = framegen.missing;
+    $('#o-framegen-s').textContent = m.length ? 'Not ready. Missing in the game folder: ' + m.join(', ') + '.'
+      : on && opts.upscaler === '0' ? 'Turn the upscaler on too, or no frames are made.'
+      : framegen.unlocker ? "Ready. NVIDIA's files and MFGUnlocker.dll are in the game folder, so RTX cards older than the 40 series can try it too."
+      : "NVIDIA's files are in the game folder.";
+  }
   function setSeg(name, v) {
     $$(`[data-seg="${name}"] button`).forEach(b => b.setAttribute('aria-pressed', b.dataset.v === v));
     const h = name === 'quality' ? helps.quality : name === 'fade' ? helps.fade : null;
@@ -538,16 +569,19 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
   }
   function loadOptions() {
     call('options').then(r => {
-      opts = r.values; helps = { quality: r.quality_help, fade: r.fade_help };
+      opts = r.values; framegen = r.framegen; helps = { quality: r.quality_help, fade: r.fade_help };
       const sel = $('#o-screen'); sel.innerHTML = '';
       const screens = r.screens.includes(opts.screen) ? r.screens : [...r.screens, opts.screen];
       for (const n of screens) { const o = document.createElement('option'); o.textContent = n; sel.appendChild(o); }
       sel.value = opts.screen;
       for (const s of ['quality', 'fade', 'prompts']) setSeg(s, opts[s]);
       controls = r.controls; drawBinds(); $('#keys-s').textContent = '';
-      const sens = $('#o-sens');
-      if (![...sens.options].some(o => o.value === opts.mouse_sensitivity)) { const o = document.createElement('option'); o.value = opts.mouse_sensitivity; o.textContent = opts.mouse_sensitivity + '%'; sens.appendChild(o); }
+      for (const [id, v, text] of [['#o-sens', opts.mouse_sensitivity, opts.mouse_sensitivity + '%'], ['#o-sharpness', opts.sharpness, opts.sharpness + ', set by hand']]) {
+        const e = $(id);
+        if (![...e.options].some(o => o.value === v)) { const o = document.createElement('option'); o.value = v; o.textContent = text; e.appendChild(o); }
+      }
       $$('[data-o]').forEach(e => e.type === 'checkbox' ? e.checked = !!opts[e.dataset.o] : e.value = opts[e.dataset.o]);
+      framegenNote();
       saveState(true, r.has_file ? 'No changes' : 'The game makes its settings file the first time it runs.');
     });
   }
@@ -562,7 +596,7 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
     opts[g.dataset.seg] = b.dataset.v; setSeg(g.dataset.seg, b.dataset.v); dirty();
   }));
   $('#o-screen').addEventListener('change', e => { opts.screen = e.target.value; dirty(); });
-  $$('[data-o]').forEach(e => e.addEventListener('change', () => { opts[e.dataset.o] = e.type === 'checkbox' ? e.checked : e.value; dirty(); }));
+  $$('[data-o]').forEach(e => e.addEventListener('change', () => { opts[e.dataset.o] = e.type === 'checkbox' ? e.checked : e.value; framegenNote(); dirty(); }));
   $('#o-myscreen').onclick = () => call('my_screen').then(n => { opts.screen = n; $('#o-screen').value = n; dirty(); });
   $$('.save').forEach(b => b.onclick = () => call('save_options', opts).then(err => {
     saveState(!err, err || 'Saved. They apply the next time the game starts.', !err);
