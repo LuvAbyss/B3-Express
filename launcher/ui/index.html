@@ -284,8 +284,10 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
           <div class="field">
             <label for="o-framegen">NVIDIA frame generation <span class="example">experimental</span></label>
             <select id="o-framegen" data-o="frame_generation"><option value="0">Off</option><option value="1">2x</option><option value="2">3x</option><option value="3">4x</option><option value="4">5x</option><option value="5">6x</option></select>
-            <p class="hint">DLSS makes frames between the game's own, so motion looks smoother on a fast screen. The controls don't get faster. Needs an upscaler on, NVIDIA's Streamline files in the folder of Bayo3_120.exe and a card NVIDIA allows it on: RTX 40 for 2x, RTX 50 for more. It turns Reflex on, and works only while the game is the active window.</p>
+            <p class="hint">DLSS makes frames between the game's own, so motion looks smoother on a fast screen. The controls don't get faster. Needs an upscaler on and a GeForce RTX card: NVIDIA allows 2x on RTX 40 and more on RTX 50. It turns Reflex on, and works only while the game is the active window.</p>
             <p class="hint" id="o-framegen-s" role="status"></p>
+            <div class="row"><button class="secondary" type="button" id="framegen-go" aria-describedby="framegen-w" hidden></button></div>
+            <p class="hint" id="framegen-w" hidden></p>
           </div>
           <div class="switch"><label for="o-fps90">90 FPS <span class="example">experimental</span><span class="hint" style="display:block;font-weight:400">Play, menus and cutscenes at 90 frames a second instead of the console's 60. Needs a strong PC and a screen of 90 Hz or more; heavy fights can still dip.</span></label><input type="checkbox" id="o-fps90" data-o="fps90"></div>
           <div class="switch"><label for="o-reflex">NVIDIA Reflex<span class="hint" style="display:block;font-weight:400">Less time between your controls and the picture, most of all when the graphics card is at its limit. GeForce 900 or newer.</span></label><input type="checkbox" id="o-reflex" data-o="reflex"></div>
@@ -454,7 +456,7 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
   }
   function setFact(id, text, cls) { const e = $(id); e.textContent = text; e.className = cls || ''; }
   function render(st) {
-    last = st; renderUpdate(st.update);
+    last = st; renderUpdate(st.update); framegenNote();
     $('#r-version').textContent = st.version; $('#h-version').textContent = st.version;
     const gpu = st.gpu || 'Looking…';
     $('#r-gpu').textContent = gpu.split(',')[0].replace(/^NVIDIA GeForce /, ''); $('#r-gpu').title = gpu;
@@ -553,15 +555,31 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
   };
 
   /* ---- Options */
-  let opts = null, helps = {}, framegen = null;
+  let opts = null, helps = {}, setupSeen = 0, setupSays = '';
   /* what the game folder has for frame generation, and what still keeps it off */
   function framegenNote() {
-    const on = opts.frame_generation !== '0', m = framegen.missing;
-    $('#o-framegen-s').textContent = m.length ? 'Not ready. Missing in the game folder: ' + m.join(', ') + '.'
-      : on && opts.upscaler === '0' ? 'Turn the upscaler on too, or no frames are made.'
-      : framegen.unlocker ? "Ready. NVIDIA's files and MFGUnlocker.dll are in the game folder, so RTX cards older than the 40 series can try it too."
-      : "NVIDIA's files are in the game folder.";
+    if (!opts || !last) return;
+    const f = last.framegen, job = f.setup, busy = !!job && !job.done, old = f.series > 0 && f.series < 40;
+    const missing = [...f.missing, ...(old && !f.unlocker ? ['MFGUnlocker.dll'] : [])], offer = f.series > 0 && missing.length > 0;
+    const text = busy ? 'Setting up… ' + job.pct + '%'
+      : setupSays || (job && job.error) ? setupSays || job.error
+      : !last.gpu ? 'Looking for your graphics card…'
+      : !f.series ? 'Your graphics card can\'t do this: it needs a GeForce RTX 20 or newer.'
+      : missing.length ? 'Not set up yet.'
+      : opts.frame_generation !== '0' && opts.upscaler === '0' ? 'Turn the upscaler on too, or no frames are made.'
+      : 'Ready: all its files are in the game folder.';
+    if ($('#o-framegen-s').textContent !== text) $('#o-framegen-s').textContent = text;
+    $('#framegen-go').hidden = $('#framegen-w').hidden = !(offer || busy);
+    $('#framegen-go').disabled = busy;
+    $('#framegen-go').textContent = old ? 'Set up for RTX ' + f.series + ' series' : 'Set up frame generation';
+    $('#framegen-w').textContent = 'One press downloads about ' + (old ? 11 : 6) + " MB and turns on 2x, with FSR 3.1 if no upscaler is on. NVIDIA's files come from NVIDIA's GitHub, under NVIDIA's license."
+      + (old ? " NVIDIA doesn't allow frame generation on this card, so it also downloads MFGUnlocker 1.7.3 from its maker's GitHub (dashdogy): a third-party file without a signature that changes NVIDIA's library while the game runs. Your antivirus may warn about it. To undo it, set this to Off, then delete MFGUnlocker.dll from the game folder." : '');
+    if (job && job.done && setupSeen !== job.run) {  /* the settings file has them already: unsaved changes elsewhere on the page stay */
+      setupSeen = job.run;
+      if (!job.error) for (const id of ['#o-upscaler', '#o-framegen']) { const e = $(id), k = e.dataset.o; if (opts[k] === '0') e.value = opts[k] = '1'; }
+    }
   }
+  $('#framegen-go').onclick = () => call('framegen_setup').then(err => { setupSays = err; framegenNote(); });
   function setSeg(name, v) {
     $$(`[data-seg="${name}"] button`).forEach(b => b.setAttribute('aria-pressed', b.dataset.v === v));
     const h = name === 'quality' ? helps.quality : name === 'fade' ? helps.fade : null;
@@ -569,7 +587,7 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
   }
   function loadOptions() {
     call('options').then(r => {
-      opts = r.values; framegen = r.framegen; helps = { quality: r.quality_help, fade: r.fade_help };
+      opts = r.values; helps = { quality: r.quality_help, fade: r.fade_help };
       const sel = $('#o-screen'); sel.innerHTML = '';
       const screens = r.screens.includes(opts.screen) ? r.screens : [...r.screens, opts.screen];
       for (const n of screens) { const o = document.createElement('option'); o.textContent = n; sel.appendChild(o); }

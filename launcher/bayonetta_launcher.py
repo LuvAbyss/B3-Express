@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 """Bayonetta 3 launcher. Settings live in the game's INI, so this and the game's own menu always agree."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -518,8 +519,18 @@ SHARPNESS = ('0', '0.2', '1', '2')  # fsr_sharpness the Options page offers, for
 UPSCALERS = ('0', '1', '2')  # upscaler: off, FSR 3.1, DLSS
 UPSCALER_MODES = ('0', '1', '2', '3', '4')  # native, quality, balanced, performance, ultra performance
 FRAME_GENERATION = ('0', '1', '2', '3', '4', '5')  # frames DLSS makes for each of the game's: off, 2x to 6x
-FRAMEGEN_FILES = ('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.dll', 'sl.pcl.dll', 'NvLowLatencyVk.dll',
-                  'nvngx_dlssg.dll')  # as the runtime's framegen.c asks for them
+# What frame generation needs beside the game (the runtime's framegen.c), each with its SHA-256: NVIDIA's files, and the unlocker
+# for cards NVIDIA refuses. Both come from their makers' own releases, never from B3-Express
+STREAMLINE = ('https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip', 'bin/x64/', {
+    'sl.interposer.dll': 'b1d7395aebd7b9722841d64dcf7433680020b6a8e421f851c16d5ba0c2182edf',
+    'sl.common.dll': '38eea3b4209afc455636ea372b5933d65fcc13becec6c84d101dcfc4d8648f75',
+    'sl.dlss_g.dll': '3ed9538df724993bea8a050195a6a78b9c8c8a566d5b05ade477aab3c390e90f',
+    'sl.reflex.dll': '443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122',
+    'sl.pcl.dll': '5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770',
+    'NvLowLatencyVk.dll': '2a77dc3e1c724b7eea5755be0ae7423752e79a2459fae72181a9f00e3507e5d6',
+    'nvngx_dlssg.dll': '8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7'})
+UNLOCKER = ('https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip', '', {
+    'MFGUnlocker.dll': 'ae31d1d40ad47c017e7a61c94b40ee828475ebc544bf4a84711c70b7fa46db7c'})
 
 
 # The keyboard's and mouse's controls, as the runtime's [Keyboard and mouse] section has them: the key, what the
@@ -568,9 +579,77 @@ def launcher_version():
         return 'dev'
 
 
-def framegen_files(folder):
-    """What the player put beside the game for frame generation: NVIDIA's files still missing, and whether an unlocker is there"""
-    return {'missing': [n for n in FRAMEGEN_FILES if not (folder / n).is_file()], 'unlocker': (folder / 'MFGUnlocker.dll').is_file()}
+def framegen_files(folder, gpu):
+    """What is beside the game for frame generation: NVIDIA's files still missing, whether an unlocker is there, and the
+    card's series (20 to 50, 0 for one that can't), from gpu_info's text"""
+    series = re.search(r'GeForce RTX ([2-5]0)\d0\b', gpu or '')
+    return {'missing': [n for n in STREAMLINE[2] if not (folder / n).is_file()],
+            'unlocker': (folder / 'MFGUnlocker.dll').is_file(), 'series': int(series[1]) if series else 0}
+
+
+class WebFile(io.RawIOBase):
+    """A file on the web, read a range at a time: a few files come out of a big zip without the rest of it"""
+
+    def __init__(self, url):
+        self.url, self.at, self.size = url, 0, 0
+        self.size = int(self._open('bytes=0-0').headers['Content-Range'].rpartition('/')[2])
+
+    def _open(self, span):
+        import urllib.request
+        answer = urllib.request.urlopen(urllib.request.Request(
+            self.url, headers={'User-Agent': 'B3-Express-launcher', 'Range': span}), timeout=30)
+        if answer.status != 206:
+            raise OSError('the server sent no part of the file')
+        return answer
+
+    def readable(self):
+        return True
+
+    def seekable(self):
+        return True
+
+    def seek(self, offset, whence=0):
+        self.at = (0, self.at, self.size)[whence] + offset
+        return self.at
+
+    def readinto(self, buffer):
+        if self.at >= self.size or not len(buffer):
+            return 0
+        with self._open(f'bytes={self.at}-{min(self.at + len(buffer), self.size) - 1}') as answer:
+            data = answer.read(len(buffer))
+        buffer[:len(data)] = data
+        self.at += len(data)
+        return len(data)
+
+
+def framegen_fetch(folder, unlocker, progress=lambda pct: None):
+    """Puts what frame generation needs into folder, the unlocker too when asked. Every file is checked against its SHA-256 before
+    any is put there. Raises ValueError with what to tell the player"""
+    import zipfile
+    new = folder / '_framegen'
+    shutil.rmtree(new, ignore_errors=True)
+    new.mkdir()
+    try:
+        packs = [(zipfile.ZipFile(io.BufferedReader(WebFile(url), 1 << 20)), inside, files)
+                 for url, inside, files in ((STREAMLINE, UNLOCKER) if unlocker else (STREAMLINE,))]
+        total, got = sum(z.getinfo(inside + n).file_size for z, inside, files in packs for n in files), 0
+        for z, inside, files in packs:
+            for name, digest in files.items():
+                h = hashlib.sha256()
+                with z.open(inside + name) as source, (new / name).open('wb') as out:
+                    while block := source.read(1 << 18):
+                        out.write(block)
+                        h.update(block)
+                        got += len(block)
+                        progress(min(99, 100 * got // total))
+                if h.hexdigest() != digest:
+                    raise ValueError(f'{name} came out different from the file B3-Express knows. Nothing was changed.')
+        if game_running():  # started while it downloaded: the files may be in use
+            raise ValueError('Close the game and try again.')
+        for path in list(new.iterdir()):
+            path.replace(folder / path.name)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
 
 
 def options_read(text):

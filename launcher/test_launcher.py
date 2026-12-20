@@ -338,13 +338,16 @@ assert L.ini_get(nv, 'reflex') == '1' and L.ini_get(nv, 'frame_warp') == '1' and
 # frame generation: off when not set
 assert o['frame_generation'] == '0'
 assert L.ini_get(L.options_apply(GAME_INI, dict(o, frame_generation='3')), 'frame_generation') == '3'
-with tempfile.TemporaryDirectory() as d:  # its files in the game folder
-    for n in L.FRAMEGEN_FILES[1:]:
+with tempfile.TemporaryDirectory() as d:  # its files in the game folder, and the card
+    for n in list(L.STREAMLINE[2])[1:]:
         (Path(d) / n).touch()
-    assert L.framegen_files(Path(d)) == {'missing': ['sl.interposer.dll'], 'unlocker': False}
+    assert L.framegen_files(Path(d), None) == {'missing': ['sl.interposer.dll'], 'unlocker': False, 'series': 0}
     for n in ('sl.interposer.dll', 'MFGUnlocker.dll'):
         (Path(d) / n).touch()
-    assert L.framegen_files(Path(d)) == {'missing': [], 'unlocker': True}
+    assert L.framegen_files(Path(d), 'x') == {'missing': [], 'unlocker': True, 'series': 0}
+    for card, series in (('NVIDIA GeForce RTX 3080, 10 GB', 30), ('NVIDIA GeForce RTX 2060 SUPER', 20), ('NVIDIA GeForce RTX 4050 Laptop GPU', 40),
+                         ('NVIDIA GeForce RTX 5090', 50), ('NVIDIA GeForce GTX 1660', 0), ('AMD Radeon RX 6700 XT', 0)):
+        assert L.framegen_files(Path(d), card)['series'] == series, card
 # wider than 16:9 the scene is drawn wider (prepared shaders for scaling); 16:10 and 16:9 aren't
 assert L.scaled_mode('resolution=1\r\naspect_ratio=2.3333\r\n') and not L.scaled_mode('resolution=1\r\naspect_ratio=1.6\r\n')
 assert not L.scaled_mode('resolution=1\r\naspect_ratio=0\r\n') and L.scaled_mode('resolution=1\r\nupscaler=1\r\n')
@@ -614,6 +617,45 @@ def served(data):  # what urlopen gives for the download
 
 
 real_urlopen = urllib.request.urlopen
+
+
+# frame generation's files: picked out of their zips by ranges, checked, and put beside the game all or none
+def ranged(request, timeout=0):
+    data = web[request.full_url]
+    first, last = map(int, request.get_header('Range')[6:].split('-'))
+    answer = io.BytesIO(data[first:last + 1])
+    answer.status, answer.headers = 206, {'Content-Range': f'bytes {first}-{last}/{len(data)}'}
+    asked.append(last + 1 - first)
+    return answer
+
+
+asked, real_sources = [], (L.STREAMLINE, L.UNLOCKER, L.game_running)
+L.game_running = lambda: False
+sha = {n: hashlib.sha256(n.encode()).hexdigest() for n in ('a.dll', 'b.dll', 'u.dll')}
+L.STREAMLINE = ('https://n', 'bin/x64/', {'a.dll': sha['a.dll'], 'b.dll': sha['b.dll']})
+L.UNLOCKER = ('https://u', '', {'u.dll': sha['u.dll']})
+web = {'https://n': package({'bin/x64/a.dll': 'a.dll', 'big': 'x' * (5 << 20), 'bin/x64/b.dll': 'b.dll'}), 'https://u': package({'u.dll': 'u.dll'})}
+urllib.request.urlopen = ranged
+try:
+    with tempfile.TemporaryDirectory() as d:
+        game = Path(d)
+        L.framegen_fetch(game, False)
+        assert sorted(p.name for p in game.iterdir()) == ['a.dll', 'b.dll'] and (game / 'b.dll').read_text() == 'b.dll'
+        assert sum(asked) < 4 << 20, asked  # the big file stays on the server
+        L.framegen_fetch(game, True)
+        assert sorted(p.name for p in game.iterdir()) == ['a.dll', 'b.dll', 'u.dll']
+    for spoil in (lambda: web.update({'https://u': package({'u.dll': 'other'})}), lambda: setattr(L, 'game_running', lambda: True)):
+        with tempfile.TemporaryDirectory() as d:
+            spoil()
+            try:
+                L.framegen_fetch(Path(d), True)
+                raise SystemExit('the setup must stop')
+            except ValueError:
+                assert not list(Path(d).iterdir())  # not one of them is put there
+            web['https://u'] = package({'u.dll': 'u.dll'})
+finally:
+    urllib.request.urlopen = real_urlopen
+    L.STREAMLINE, L.UNLOCKER, L.game_running = real_sources
 try:
     for bad, why in ((package({'../out.txt': 'x'}), 'outside'), (package({'readme.txt': 'x'}), 'package')):
         try:

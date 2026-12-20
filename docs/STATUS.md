@@ -15,11 +15,11 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | | |
 |---|---|
 | Latest release | 0.4.3 (2026-12-06), packaged from `4fffbb6` (runtime `fb95b345`); the user publishes it on GitHub |
-| Installed in `output/` | runtime `565a2de3` from 2026-12-20: 0.4.3 plus FSR 3.1 and DLSS upscaling, Reflex, Frame Warp and frame generation (not committed), game code `fec4540c`, NVIDIA's DLLs beside it. Set to `upscaler=1`, `upscaler_mode=0`, the rest off. The unsigned `MFGUnlocker.dll` (`ae31d1d4`) is there too, on the user's request, for frame generation on the RTX 3080 (`frame_generation=0` until switched on). Rollback `diagnostics/install-20261220b` |
+| Installed in `output/` | runtime `565a2de3` from 2026-12-20: 0.4.3 plus FSR 3.1 and DLSS upscaling, Reflex, Frame Warp and frame generation (committed, not pushed), game code `fec4540c`, NVIDIA's DLLs beside it. Set to `upscaler=1`, `upscaler_mode=0`, the rest off. The unsigned `MFGUnlocker.dll` (`ae31d1d4`) is there too, on the user's request, for frame generation on the RTX 3080 (`frame_generation=0` until switched on). Rollback `diagnostics/install-20261220b` |
 | Played | 80 minutes of 0.4.2's runtime on 2026-12-05: 88.9 FPS, 1% low 71.4, a 2.4 s freeze from shaders compiled in play |
 | Next | the stage names against the next session's freezes and dips; RecompLauncher's Developer tab on the package; FSR 3.1: anti-aliasing with objects' motion and sharpening installed, to play by hand; upscaling with FSR 3.1 and DLSS, NVIDIA Reflex and Frame Warp installed, to play by hand; frame generation on the RTX 3080 installed with the unlocker, to play by hand |
 
-## NVIDIA Reflex and Frame Warp (installed 2026-12-20, not committed)
+## NVIDIA Reflex and Frame Warp (installed 2026-12-20, committed)
 
 - **What:** `reflex=1` shortens the time from a frame's start to the display. `frame_warp=1` (Reflex 2 Frame Warp) turns each finished
   picture by what the mouse moved since the game read it, before the HUD goes over it. Both are off unless set. The launcher's
@@ -57,7 +57,7 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 - **Not checked:** play by hand, above all the feel of the mouse and the keys with the faster reading, fullscreen, changing the window's
   size with either on, a real mouse with Frame Warp (runs used a test motion), RTX 20, 40 and 50 cards.
 
-## NVIDIA frame generation (installed 2026-12-20, not committed)
+## NVIDIA frame generation (installed 2026-12-20, committed)
 
 - **What:** `frame_generation` 1 to 5 shows 2 to 6 frames for each of the game's: DLSS makes the ones between. 0, off, is the default. The
   launcher's Graphics page has it. It turns Reflex on, which NVIDIA requires.
@@ -93,11 +93,20 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
   picture of made frames at 3x and more, the cost in latency, fullscreen, RTX 40 and 50, more than one screen.
 - **Known ahead:** 70% of the draws with bones have no motion of their own yet (step 2 below), which made frames can show on characters.
 
-**In the launcher:** under the setting, a line says which of NVIDIA's files are missing in the game folder, that the upscaler is off,
-or that the files are there, and an unlocker if there is one (`framegen_files` in `launcher/bayonetta_launcher.py`,
-`framegenNote` in `ui/index.html`). It does not look at the graphics card.
+**In the launcher, one button sets it up** (2026-12-20, after VODKA's launcher). Under the setting, "Set up for RTX 20/30 series":
 
-## Upscaling with FSR 3.1 and DLSS (installed 2026-12-20, not committed)
+- **What:** one press downloads about 11 MB into the game folder and turns on 2x, with FSR 3.1 if no upscaler is on. RTX 40 and 50 get
+  "Set up frame generation", the same without the unlocker. Other cards get no button. The text beside it says that the unlocker is
+  a third-party file without a signature that NVIDIA doesn't provide for. With every file there the button is gone.
+- **Mechanism** (`framegen_fetch`, `WebFile` in `launcher/bayonetta_launcher.py`, `framegen_setup` in `web_launcher.py`, `framegenNote` in
+  `ui/index.html`): the files come from NVIDIA's Streamline 2.14.16 and MFGUnlocker 1.7.3 releases on GitHub, read by ranges, so the
+  276 MB of the first stay there. Each file's SHA-256 is fixed in the launcher. All are checked before any is put in place. A newer
+  version needs new addresses and sums there. The repository and the releases still hold none of these files.
+- **Checked:** the sums against the files both archives list (size and CRC); `test_launcher.py` (a changed file or a running game leaves the
+  folder as it was); the launcher's own code on a temporary folder with these DLLs served from this PC; the page in each state.
+- **Not checked:** the download itself over the internet, the real window, a 20 or 40 series card, what antivirus programs say.
+
+## Upscaling with FSR 3.1 and DLSS (installed 2026-12-20, committed)
 
 - **What:** the 3D scene is drawn smaller than the window and FSR 3.1 or DLSS makes the window's size of it. `fsr3` is gone; in its
   place `upscaler` (0 off, 1 FSR 3.1, 2 DLSS) and `upscaler_mode` (0 native, 1 quality 1.5x, the default, 2 balanced 1.7x,
@@ -128,7 +137,7 @@ or that the files are there, and an unlocker if there is one (`framegen_files` i
 - **Not checked:** play by hand, fights, cutscenes, the shop, AMD and Intel cards, weaker cards (where the smaller scene should save
   more), other versions of the DLL, aspect ratios other than 16:9 with an upscaler.
 
-## FSR 3.1 in the launcher (2026-12-20; not committed; its switch replaced by the two settings above)
+## FSR 3.1 in the launcher (2026-12-20; committed; its switch replaced by the two settings above)
 
 - **What:** the Graphics page has "FSR 3.1 anti-aliasing" (experimental, off unless set) and "FSR sharpening" (`fsr_sharpness` 0, 0.2,
   1 or 2; a value set by hand is shown and kept). The launcher runs from the repository here, so it shows them from its next start.
@@ -138,7 +147,7 @@ or that the files are there, and an unlocker if there is one (`framegen_files` i
   the two changes their two lines only. The page drawn by headless Edge with those settings.
 - **Not done:** the old window (PCs without WebView2) has neither setting. Not checked: a click through in the real window.
 
-## FSR 3.1, step 3: sharpening (installed 2026-12-20, not committed)
+## FSR 3.1, step 3: sharpening (installed 2026-12-20, committed)
 
 - **Why:** FSR 3.1's result was softer than the picture without it, moving or still: 13 against 19 in the detail measure below.
 - **Installed** 2026-12-20 with steps 1 and 2 at the user's request: runtime `104bb6b3`, game code `fec4540c`, `fsr3=1` in the ini.
@@ -157,7 +166,7 @@ or that the files are there, and an unlocker if there is one (`framegen_files` i
   - With `fsr=1.5` and `resolution=2` both run. The validation layer reports nothing new. ctest: the same 14 fail as before.
 - **Not done:** the quality modes. The launcher's setting came after, above. Not checked: by eye in motion, AMD and Intel cards.
 
-## FSR 3.1, step 2: objects' own motion (installed 2026-12-20, not committed)
+## FSR 3.1, step 2: objects' own motion (installed 2026-12-20, committed)
 
 - **Why:** with step 1 everything had the camera's motion, so what moves by itself (the player most of all) broke up:
   trim, belt and hood turned to mush while she attacked, and blurred while the camera turned.
@@ -191,7 +200,7 @@ or that the files are there, and an unlocker if there is one (`framegen_files` i
   all keep the camera's motion. Sharpening, the quality modes, the launcher's setting. Not checked: enemies, cutscenes, the
   shop, AMD and Intel cards, play by hand.
 
-## FSR 3.1 as anti-aliasing, step 1 (installed 2026-12-20, not committed)
+## FSR 3.1 as anti-aliasing, step 1 (installed 2026-12-20, committed)
 
 - **Why:** the port had no temporal anti-aliasing: edges and fine detail crawl at any resolution. First step of the plan
   below ("FSR 3.1: what it needs"): the scene at its own size, with the camera's motion only.

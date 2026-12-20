@@ -59,6 +59,7 @@ class Api:
         self._gpu = None
         self._asset = None  # the newer release's package, once check_update found one
         self._update = None  # its download: {'pct', 'error'}
+        self._framegen = None  # the frame generation setup: {'run', 'pct', 'error', 'done'}
         self._text = self._read_ini()
         threading.Thread(target=lambda: setattr(self, '_gpu', L.gpu_info()), daemon=True).start()
 
@@ -77,6 +78,7 @@ class Api:
                 'stale': (cache / 'prepared.txt').is_file() and not prepared, 'running': running,
                 'job': self._job.view() if self._job else None, 'note': self._exit_note, 'gpu': self._gpu,
                 'update': self._update,
+                'framegen': dict(L.framegen_files(L.GAME, self._gpu), setup=self._framegen),
                 'version': L.launcher_version(), 'last': L.session_stats(L.GAME / (L.NAME + '.log')),
                 'codemods': files and L.CODE.is_file() and L.STAMP.is_file() and L.code_mods_changed(),
                 'program': (L.GAME / (L.NAME + '.exe')).is_file(), 'program_path': str(L.GAME / (L.NAME + '.exe'))}
@@ -228,7 +230,6 @@ class Api:
         self._text = self._read_ini()
         return {'values': L.options_read(self._text), 'quality_help': L.QUALITY_HELP, 'fade_help': L.FADE_HELP,
                 'screens': [n for n, _ in L.SCREENS], 'has_file': L.INI.is_file(),
-                'framegen': L.framegen_files(L.GAME),
                 'controls': [list(row) for row in L.KBM_KEYS]}
 
     def save_options(self, values):
@@ -239,6 +240,35 @@ class Api:
             return f'The options could not be saved: {e}'
         self._text = text
         return ''
+
+    def framegen_setup(self):
+        """Downloads what frame generation needs and turns it on. '' when it started, else why not"""
+        series = L.framegen_files(L.GAME, self._gpu)['series']
+        if not series:
+            return 'This needs a GeForce RTX card.'
+        if self._busy() or (self._framegen and not self._framegen['done']):
+            return 'Something is already running.'
+        if L.game_running():
+            return 'Close the game first.'
+        self._framegen = {'run': time.time(), 'pct': 0, 'error': '', 'done': False}
+        threading.Thread(target=self._framegen_run, args=(series < 40,), daemon=True).start()
+        return ''
+
+    def _framegen_run(self, unlocker):
+        job = self._framegen
+        try:
+            L.framegen_fetch(L.GAME, unlocker, lambda pct: job.update(pct=pct))
+            text = self._read_ini()
+            for key, after in (('upscaler', 'resolution'), ('frame_generation', 'upscaler_mode')):  # what is on stays as it is
+                if L.ini_get(text, key, '0') == '0':
+                    text = L.ini_set(text, key, '1', after)
+            L.write_ini(text)
+            self._text = text
+        except Exception as e:  # the page must never stay on a running job
+            if not isinstance(e, ValueError):
+                L.log_error(type(e), e, e.__traceback__)
+            job['error'] = str(e) if isinstance(e, ValueError) else f'The setup didn\'t finish ({L.error_text(e)}). Try again.'
+        job['done'] = True
 
     def my_screen(self):
         user32 = ctypes.windll.user32
