@@ -572,7 +572,7 @@ select { background: var(--raise); border: 1px solid var(--line); border-radius:
     $('#framegen-go').hidden = $('#framegen-w').hidden = !(offer || busy);
     $('#framegen-go').disabled = busy;
     $('#framegen-go').textContent = old ? 'Set up for RTX ' + f.series + ' series' : 'Set up frame generation';
-    $('#framegen-w').textContent = 'One press downloads about ' + (old ? 11 : 6) + " MB and turns on 2x, with FSR 3.1 if no upscaler is on. NVIDIA's files come from NVIDIA's GitHub, under NVIDIA's license."
+    $('#framegen-w').textContent = 'One press downloads about ' + (old ? 16 : 11) + " MB and turns on 2x, with FSR 3.1 if no upscaler is on. NVIDIA's files come from NVIDIA's GitHub, under NVIDIA's license."
       + (old ? " NVIDIA doesn't allow frame generation on this card, so it also downloads MFGUnlocker 1.7.3 from its maker's GitHub (dashdogy): a third-party file without a signature that changes NVIDIA's library while the game runs. Your antivirus may warn about it. To undo it, set this to Off, then delete MFGUnlocker.dll from the game folder." : '');
     if (job && job.done && setupSeen !== job.run) {  /* the settings file has them already: unsaved changes elsewhere on the page stay */
       setupSeen = job.run;

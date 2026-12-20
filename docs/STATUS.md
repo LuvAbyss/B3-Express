@@ -95,7 +95,7 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 
 **In the launcher, one button sets it up** (2026-12-20, after VODKA's launcher). Under the setting, "Set up for RTX 20/30 series":
 
-- **What:** one press downloads about 11 MB into the game folder and turns on 2x, with FSR 3.1 if no upscaler is on. RTX 40 and 50 get
+- **What:** one press downloads about 16 MB into the game folder and turns on 2x, with FSR 3.1 if no upscaler is on. RTX 40 and 50 get
   "Set up frame generation", the same without the unlocker. Other cards get no button. The text beside it says that the unlocker is
   a third-party file without a signature that NVIDIA doesn't provide for. With every file there the button is gone.
 - **Mechanism** (`framegen_fetch`, `WebFile` in `launcher/bayonetta_launcher.py`, `framegen_setup` in `web_launcher.py`, `framegenNote` in
@@ -103,8 +103,9 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
   276 MB of the first stay there. Each file's SHA-256 is fixed in the launcher. All are checked before any is put in place. A newer
   version needs new addresses and sums there. The repository and the releases still hold none of these files.
 - **Checked:** the sums against the files both archives list (size and CRC); `test_launcher.py` (a changed file or a running game leaves the
-  folder as it was); the launcher's own code on a temporary folder with these DLLs served from this PC; the page in each state.
-- **Not checked:** the download itself over the internet, the real window, a 20 or 40 series card, what antivirus programs say.
+  folder as it was); the page in each state; the real download into a temporary folder (2026-12-20, RTX 3080): 9.9 s, 22 requests, 15.9 MB,
+  all eight files right, 2x and FSR 3.1 turned on, nothing removed by the antivirus in 20 s.
+- **Not checked:** the real window, a 20 or 40 series card, what antivirus programs say.
 
 ## Upscaling with FSR 3.1 and DLSS (installed 2026-12-20, committed)
 
