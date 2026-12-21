@@ -19,6 +19,19 @@ never the user's save. The notes behind each section are in the `diagnostics/*/R
 | Played | 80 minutes of 0.4.2's runtime on 2026-12-05: 88.9 FPS, 1% low 71.4, a 2.4 s freeze from shaders compiled in play |
 | Next | the stage names against the next session's freezes and dips; RecompLauncher's Developer tab on the package; FSR 3.1: anti-aliasing with objects' motion and sharpening installed, to play by hand; upscaling with FSR 3.1 and DLSS, NVIDIA Reflex and Frame Warp installed, to play by hand; frame generation on the RTX 3080 installed with the unlocker, to play by hand |
 
+## Release 0.5.0 (2026-12-21)
+
+- **Contents:** FSR 3.1 and DLSS upscaling, NVIDIA Reflex, Frame Warp and frame generation, and the launcher's one-button setup for it
+  (`9388e2c`, `9e91c6a`, `443f8c7`, `a135c32`). The sections below. Named 0.5.0 by the user.
+- **Files:** runtime `b4cc64cd`, built from `a135c32` with its commit stamp (the installed `565a2de3`'s source); zip `45f12a47`, 84.5 MB,
+  1,017 files, none of NVIDIA's and no unlocker; notes `release/RELEASE-NOTES-0.5.0.md`.
+- **New-player test** on the unzipped package (`test-fresh.py --web`, RTX 3080): Install from an extracted dump in 191 s, no error, next
+  step Play; the game drew 1,200 frames and exited 0. The same on the package first made as 0.4.4: 196 s, exit 0.
+- **Played** before packaging, the installed runtime with DLSS Quality, 3x and Frame Warp at 60 FPS, 17 minutes: 84 of 102 blocks of
+  600 frames showed 1,800, the rest menus, loads and cutscenes.
+- **Not checked:** the new options from the package itself, the launcher's setup button in a real window, an update from 0.4.3,
+  RTX 20, 40 and 50, AMD and Intel with FSR 3.1.
+
 ## NVIDIA Reflex and Frame Warp (installed 2026-12-20, committed)
 
 - **What:** `reflex=1` shortens the time from a frame's start to the display. `frame_warp=1` (Reflex 2 Frame Warp) turns each finished

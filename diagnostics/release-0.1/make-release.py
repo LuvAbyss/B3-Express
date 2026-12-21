@@ -4,12 +4,12 @@ import shutil
 import zipfile
 from pathlib import Path
 
-VERSION = '0.4.3'
+VERSION = '0.5.0'
 root = Path.cwd()
 name = f'B3-Express-{VERSION}-windows-x64'
 out = root / 'release' / name
-exe = root / 'diagnostics/release-0.1/Bayo3_120-0.4.3-release.exe'  # built from 4fffbb6: 0.4.2's runtime (c92a9a6) with the stage names in the log, which 13250e57 installed carries, with the commit stamp
-assert hashlib.sha256(exe.read_bytes()).hexdigest().startswith('fb95b345')
+exe = root / 'diagnostics/release-0.1/Bayo3_120-0.5.0-release.exe'  # built from a135c32: the installed 565a2de3's source (FSR 3.1, DLSS, Reflex, Frame Warp, frame generation and the launcher's setup), with the commit stamp
+assert hashlib.sha256(exe.read_bytes()).hexdigest().startswith('b4cc64cd')
 assert not (root / 'release' / (name + '.zip')).exists(), 'this version is already packaged: raise VERSION'
 if out.exists():
     shutil.rmtree(out)
